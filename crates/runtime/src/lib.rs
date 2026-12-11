@@ -50,6 +50,12 @@ use ya_runtime_sdk::{
 
 const FILE_DEPLOYMENT: &str = "deployment.json";
 const DEFAULT_CWD: &str = "/";
+/// Guest buffer for each stdout/stderr pipe of a run or entrypoint process.
+/// The host fetches at most one buffer per round trip to the guest, so this
+/// bounds the output rate: 4 KiB gave about 35 MiB/s, 60 KiB about 100 MiB/s.
+/// Stay below 64 KiB, where the exe-unit splits output events; 64 KiB - 1
+/// measured slower than 60 KiB. A full buffer pauses the process, as before.
+const OUTPUT_BUFFER: u64 = 60 * 1024;
 
 #[derive(StructOpt, Clone, Default)]
 #[structopt(rename_all = "kebab-case")]
@@ -386,8 +392,8 @@ async fn run_process(
     let argv = run.args.iter().map(|s| s.as_ref()).collect::<Vec<&str>>();
     let fds = [
         None,
-        Some(RedirectFdType::RedirectFdPipeCyclic(0x1000)),
-        Some(RedirectFdType::RedirectFdPipeCyclic(0x1000)),
+        Some(RedirectFdType::RedirectFdPipeCyclic(OUTPUT_BUFFER)),
+        Some(RedirectFdType::RedirectFdPipeCyclic(OUTPUT_BUFFER)),
     ];
     let mut ga = ga.lock().await;
     let result = if entrypoint {

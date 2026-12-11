@@ -336,7 +336,7 @@ async fn notification_into_status(
 ) -> Option<server::ProcessStatus> {
     match notification {
         Notification::OutputAvailable { id, fd } => {
-            log::debug!("Process {} has output available on fd {}", id, fd);
+            log::trace!("Process {} has output available on fd {}", id, fd);
             Some(output_status(id, fd, query_output(&ga, id, fd).await))
         }
         Notification::ProcessDied { id, reason } => {
