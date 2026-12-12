@@ -2,6 +2,7 @@ mod boot;
 pub mod io;
 mod network;
 mod process;
+mod proxy;
 mod rtnetlink;
 mod service;
 mod signals;
@@ -44,6 +45,16 @@ pub unsafe fn run(envp: *mut *mut u8) -> crate::error::Result<()> {
     )?;
     set_vsock_buffer_size(&fd, VSOCK_BUFFER)
         .context("limiting the manager vsock receive buffer")?;
+    rustix::net::connect(&fd, &vsock_address(2, ya_vm_agent_protocol::VSOCK_PORT))
+        .context("connecting to embedded OpenVMM vsock relay")?;
+    eprintln!(
+        "Guest agent connected through virtio-vsock port {}",
+        ya_vm_agent_protocol::VSOCK_PORT
+    );
+    service::serve(File::from(fd), environment)
+}
+
+fn vsock_address(cid: u32, port: u32) -> SocketAddrAny {
     // rustix exposes AF_VSOCK but does not yet provide a typed sockaddr_vm.
     // Linux's 16-byte layout below has no padding and is fully initialized.
     #[repr(C)]
@@ -57,23 +68,17 @@ pub unsafe fn run(envp: *mut *mut u8) -> crate::error::Result<()> {
     let address = VmAddress {
         family: 40,
         reserved: 0,
-        port: ya_vm_agent_protocol::VSOCK_PORT,
-        cid: 2,
+        port,
+        cid,
         zero: [0; 4],
     };
     // SAFETY: sockaddr_vm is valid for AF_VSOCK and all 16 bytes are initialized.
-    let address = unsafe {
+    unsafe {
         SocketAddrAny::read(
             (&address as *const VmAddress).cast(),
             core::mem::size_of::<VmAddress>() as _,
         )
-    };
-    rustix::net::connect(&fd, &address).context("connecting to embedded OpenVMM vsock relay")?;
-    eprintln!(
-        "Guest agent connected through virtio-vsock port {}",
-        ya_vm_agent_protocol::VSOCK_PORT
-    );
-    service::serve(File::from(fd), environment)
+    }
 }
 
 // Linux 5.10 never answers OpenVMM's CREDIT_REQUEST, and OpenVMM reads the

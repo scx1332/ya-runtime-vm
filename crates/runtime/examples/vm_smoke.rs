@@ -20,6 +20,9 @@ use ya_runtime_vm::{
 
 #[path = "vm_smoke/network.rs"]
 mod network;
+#[cfg(unix)]
+#[path = "vm_smoke/vpn_connect.rs"]
+mod vpn_connect;
 
 struct Events(mpsc::UnboundedSender<server::ProcessStatus>);
 impl RuntimeHandler for Events {
@@ -240,6 +243,10 @@ async fn commands(
         "NETWORK_OK {mode}: host MTUs {}/{} applied; IPv4 and INET IPv6 packets up to the MTU crossed the expected Ethernet peers",
         mtus[0], mtus[1]
     );
+    #[cfg(unix)]
+    if mode == "both" && !pv_security {
+        vpn_connect::check(&data, &mut events).await?;
+    }
     for (role, uid) in [("root", 0), ("user", 1000)] {
         let pid = ga
             .lock()

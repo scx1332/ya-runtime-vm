@@ -187,6 +187,171 @@ fn network(mode: &str, mtus: [usize; 2]) {
     println!("NETWORK_OK {mode}");
 }
 
+/// FNV-1a; vm_smoke computes the same over what it sent or received.
+fn fnv(mut hash: u64, bytes: &[u8]) -> u64 {
+    for byte in bytes {
+        hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+const FNV: u64 = 0xcbf29ce484222325;
+/// Byte `i` of a bulk stream; differs between 64 KiB blocks.
+fn pattern(offset: u64, bytes: &mut [u8]) {
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        let i = offset + i as u64;
+        *byte = (i ^ (i >> 11) ^ (i >> 23)) as u8;
+    }
+}
+
+/// Target of the VPN_CONNECT checks in vm_smoke. The first byte of each
+/// connection selects a behaviour; outcomes seen in the guest are kept by
+/// tag and returned by 'Q'.
+fn tcp_server(port: &str) {
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+    type Outcomes = Arc<(Mutex<std::collections::HashMap<u8, String>>, Condvar)>;
+    fn record(outcomes: &Outcomes, tag: u8, outcome: String) {
+        outcomes.0.lock().unwrap().insert(tag, outcome);
+        outcomes.1.notify_all();
+    }
+    fn byte(s: &mut TcpStream) -> io::Result<u8> {
+        let mut b = [0];
+        s.read_exact(&mut b)?;
+        Ok(b[0])
+    }
+    // I/O errors end only their connection: the host aborts some on purpose,
+    // and the probe is built with panic=abort.
+    fn serve(mut s: TcpStream, outcomes: Outcomes) -> io::Result<()> {
+        let mut buf = vec![0; 65536];
+        match byte(&mut s)? {
+            // Echo until the host's FIN, then FIN.
+            b'E' => loop {
+                match s.read(&mut buf)? {
+                    0 => return s.shutdown(std::net::Shutdown::Write),
+                    n => s.write_all(&buf[..n])?,
+                }
+            },
+            // Upload: count and hash everything until the host's FIN.
+            b'U' => {
+                let (mut count, mut hash) = (0u64, FNV);
+                loop {
+                    match s.read(&mut buf)? {
+                        0 => break,
+                        n => (count, hash) = (count + n as u64, fnv(hash, &buf[..n])),
+                    }
+                }
+                writeln!(s, "{count} {hash:016x}")?;
+            }
+            // Download: send the pattern, FIN, then wait for the host's FIN.
+            b'D' => {
+                let mut size = [0; 8];
+                s.read_exact(&mut size)?;
+                let size = u64::from_le_bytes(size);
+                let mut sent = 0;
+                while sent < size {
+                    let n = (size - sent).min(buf.len() as u64) as usize;
+                    pattern(sent, &mut buf[..n]);
+                    s.write_all(&buf[..n])?;
+                    sent += n as u64;
+                }
+                s.shutdown(std::net::Shutdown::Write)?;
+                while s.read(&mut buf)? != 0 {}
+            }
+            // Guest half-close: FIN first, then count what still arrives.
+            b'F' => {
+                let tag = byte(&mut s)?;
+                s.write_all(b"FIN")?;
+                s.shutdown(std::net::Shutdown::Write)?;
+                let mut count = 0;
+                loop {
+                    match s.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => count += n,
+                        Err(e) => {
+                            record(&outcomes, tag, format!("error {e}"));
+                            return Ok(());
+                        }
+                    }
+                }
+                record(&outcomes, tag, format!("read {count} after FIN"));
+            }
+            // Host abort: expect RST, also after an earlier FIN.
+            b'A' => {
+                let tag = byte(&mut s)?;
+                let outcome = loop {
+                    match s.read(&mut buf) {
+                        Ok(0) => {
+                            let start = Instant::now();
+                            break loop {
+                                if let Ok(Some(e)) = s.take_error() {
+                                    break format!(
+                                        "eof then reset errno {} after {} ms",
+                                        e.raw_os_error().unwrap_or(0),
+                                        start.elapsed().as_millis()
+                                    );
+                                }
+                                if start.elapsed() > Duration::from_secs(6) {
+                                    break "eof only".to_string();
+                                }
+                                std::thread::sleep(Duration::from_millis(10));
+                            };
+                        }
+                        Ok(_) => {}
+                        Err(e) => break format!("reset errno {}", e.raw_os_error().unwrap_or(0)),
+                    }
+                };
+                record(&outcomes, tag, outcome);
+            }
+            // Guest reset: close with SO_LINGER 0, which sends RST.
+            b'R' => {
+                #[repr(C)]
+                struct Linger(i32, i32);
+                unsafe extern "C" {
+                    fn setsockopt(
+                        fd: i32,
+                        level: i32,
+                        name: i32,
+                        value: *const Linger,
+                        len: u32,
+                    ) -> i32;
+                }
+                use std::os::fd::AsRawFd;
+                // SAFETY: a valid socket and a live, initialized struct linger.
+                let set = unsafe { setsockopt(s.as_raw_fd(), 1, 13, &Linger(1, 0), 8) };
+                assert_eq!(set, 0, "SO_LINGER");
+            }
+            // Hold until the host's FIN.
+            b'H' => while s.read(&mut buf)? != 0 {},
+            b'Q' => {
+                let tag = byte(&mut s)?;
+                let (outcomes, changed) = &*outcomes;
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let mut map = outcomes.lock().unwrap();
+                while !map.contains_key(&tag) && Instant::now() < deadline {
+                    map = changed
+                        .wait_timeout(map, Duration::from_millis(100))
+                        .unwrap()
+                        .0;
+                }
+                let outcome = map.get(&tag).cloned().unwrap_or("none".into());
+                drop(map);
+                writeln!(s, "{outcome}")?;
+            }
+            other => panic!("unknown tcp-server command {other}"),
+        }
+        Ok(())
+    }
+    let listener = TcpListener::bind(format!("0.0.0.0:{port}")).unwrap();
+    let outcomes = Outcomes::default();
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        let outcomes = outcomes.clone();
+        std::thread::spawn(move || serve(stream, outcomes));
+    }
+}
+
 fn main() {
     let args: Vec<_> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
@@ -265,6 +430,7 @@ fn main() {
         }
         Some("signal-entrypoint") => fs::write("/tmp/entrypoint-go", b"go").unwrap(),
         Some("cwd") => println!("{}", std::env::current_dir().unwrap().display()),
+        Some("tcp-server") => tcp_server(&args[2]),
         _ => panic!("unknown probe mode"),
     }
 }

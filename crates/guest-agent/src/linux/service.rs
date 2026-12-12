@@ -1,4 +1,4 @@
-use super::{ROOT, boot, signals::ChildSignals, transport::Connection};
+use super::{ROOT, boot, proxy::Proxy, signals::ChildSignals, transport::Connection};
 use super::{io::File, process};
 use crate::error::{Context, Result};
 use alloc::{
@@ -85,6 +85,7 @@ struct Reactor {
     environment: Vec<CString>,
     quitting: bool,
     shutdown: bool,
+    proxy: Option<Proxy>,
 }
 impl Reactor {
     fn new(stream: File, environment: Vec<CString>) -> Result<Self> {
@@ -112,6 +113,7 @@ impl Reactor {
             environment,
             quitting: false,
             shutdown: false,
+            proxy: None,
         })
     }
     fn event(&mut self, event: Event) -> Result<()> {
@@ -146,7 +148,19 @@ impl Reactor {
                 data: EventData::new_u64(0),
                 flags: EventFlags::empty(),
             }; 64];
-            let ready = match epoll::wait(&self.poll, &mut events[..], None) {
+            // Proxy connects and headers have deadlines; nothing else times out.
+            let timeout = self
+                .proxy
+                .as_ref()
+                .and_then(Proxy::next_deadline)
+                .map(|deadline| {
+                    let ms = deadline.saturating_sub(super::proxy::now_ms());
+                    rustix::event::Timespec {
+                        tv_sec: (ms / 1000) as i64,
+                        tv_nsec: ((ms % 1000) * 1_000_000) as i64,
+                    }
+                });
+            let ready = match epoll::wait(&self.poll, &mut events[..], timeout.as_ref()) {
                 Ok(events) => events,
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(error) => return Err(error.into()),
@@ -174,11 +188,19 @@ impl Reactor {
                         self.signals.drain()?;
                         self.reap()?;
                     }
+                    token if token & 3 == super::proxy::TAG => {
+                        if let Some(proxy) = &mut self.proxy {
+                            proxy.event(&self.poll, token);
+                        }
+                    }
                     token if !self.quitting => {
                         self.read_output(token >> 2, (token & 3) as usize - 1)?
                     }
                     _ => {}
                 }
+            }
+            if let Some(proxy) = &mut self.proxy {
+                proxy.expire(&self.poll, super::proxy::now_ms());
             }
             if !self.quitting {
                 self.completed()?;
@@ -482,7 +504,12 @@ impl Reactor {
     }
 }
 pub fn serve(stream: File, environment: Vec<CString>) -> Result<()> {
-    Reactor::new(stream, environment)?.run()
+    let mut reactor = Reactor::new(stream, environment)?;
+    // Without the listener the agent still serves the control channel.
+    reactor.proxy = Proxy::listen(&reactor.poll)
+        .map_err(|e| eprintln!("VPN connect proxy unavailable: {e:#}"))
+        .ok();
+    reactor.run()
 }
 /// Opens a path in the container root; created files are private (0600).
 pub fn root_file(path: &[u8], flags: OFlags) -> Result<File> {

@@ -127,6 +127,53 @@ pub fn decode(bytes: &[u8]) -> Result<Message, postcard::Error> {
     postcard::from_bytes_crc32(bytes, CRC.digest())
 }
 
+/// Connect-and-pipe: the host opens one vsock connection to this port per TCP
+/// connection, sends [`ProxyOpen`], reads [`ProxyResult`], then both sides
+/// exchange raw bytes. Frames use the control channel's framing; yagna
+/// implements them from the bytes pinned in the tests below.
+pub const PROXY_PORT: u32 = 1025;
+pub const PROXY_VERSION: u16 = 1;
+/// Largest ProxyOpen frame body (postcard and CRC) the agent accepts.
+pub const PROXY_MAX_FRAME: usize = 64;
+pub const PROXY_MAX_CONNECT_TIMEOUT_MS: u32 = 30_000;
+pub const PROXY_MAX_CONNECTIONS: usize = 64;
+/// `iface` of the VPN interface, as in [`Network::iface`].
+pub const PROXY_IFACE_VPN: u16 = 0;
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
+pub struct ProxyOpen {
+    pub version: u16,
+    pub iface: u16,
+    /// IPv6, or IPv4 mapped as ::ffff:a.b.c.d.
+    pub addr: [u8; 16],
+    pub port: u16,
+    /// 0 or more than 30 s means 30 s.
+    pub connect_timeout_ms: u32,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
+pub enum ProxyResult {
+    Connected { local_port: u16 },
+    Failed { errno: u32 },
+}
+
+/// A complete proxy frame: little-endian u32 length, postcard, CRC-32C.
+pub fn proxy_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, postcard::Error> {
+    let body = postcard::to_allocvec_crc32(value, CRC.digest())?;
+    let mut frame = Vec::with_capacity(body.len() + 4);
+    frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&body);
+    Ok(frame)
+}
+
+/// Decodes a proxy frame body (without the length prefix); trailing bytes are rejected.
+pub fn decode_proxy<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, postcard::Error> {
+    match postcard::take_from_bytes_crc32(body, CRC.digest())? {
+        (value, []) => Ok(value),
+        _ => Err(postcard::Error::DeserializeBadEncoding),
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct FrameSizeError;
 impl core::fmt::Display for FrameSizeError {
@@ -182,6 +229,44 @@ mod tests {
             };
             assert_eq!(decode(&encode(&message).unwrap()).unwrap(), message);
         }
+    }
+    /// The worked examples of docs/vpn-connect-wire.md; yagna implements them.
+    #[test]
+    fn proxy_frames_match_the_wire_document() {
+        let hex = |bytes: &[u8]| {
+            bytes
+                .iter()
+                .map(|b| alloc::format!("{b:02x}"))
+                .collect::<String>()
+        };
+        let open = ProxyOpen {
+            version: PROXY_VERSION,
+            iface: PROXY_IFACE_VPN,
+            addr: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 71, 0, 2],
+            port: 8080,
+            connect_timeout_ms: 5000,
+        };
+        // The worked examples in WIRE.md.
+        let frame = proxy_frame(&open).unwrap();
+        assert_eq!(
+            hex(&frame),
+            "1a000000010000000000000000000000ffff0a470002903f8827947b5323"
+        );
+        assert_eq!(decode_proxy::<ProxyOpen>(&frame[4..]).unwrap(), open);
+        for (result, expected) in [
+            (
+                ProxyResult::Connected { local_port: 40000 },
+                "0800000000c0b80268e787c3",
+            ),
+            (ProxyResult::Failed { errno: 13 }, "06000000010d76a3eb5d"),
+        ] {
+            let frame = proxy_frame(&result).unwrap();
+            assert_eq!(hex(&frame), expected);
+            assert_eq!(decode_proxy::<ProxyResult>(&frame[4..]).unwrap(), result);
+        }
+        let mut frame = proxy_frame(&open).unwrap();
+        frame.push(0);
+        assert!(decode_proxy::<ProxyOpen>(&frame[4..]).is_err());
     }
     #[test]
     fn frame_limit_rejects_length_before_allocation() {

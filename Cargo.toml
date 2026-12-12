@@ -5,6 +5,7 @@ members = [
     "crates/guest-agent",
     "third_party/fuse",
     "third_party/virtio_net",
+    "third_party/virtio_vsock",
     "build/openvmm/vmm_core/virt_kvm",
     "build/openvmm/vm/kvm",
 ]
@@ -13,7 +14,10 @@ resolver = "2"
 
 [workspace.dependencies]
 ya-runtime-sdk = { git = "https://github.com/golemfactory/ya-runtime-sdk.git", rev = "0395b0c704ef644d7f0554ac41e319f03b11c068" }
-ya-runtime-api = { git = "https://github.com/golemfactory/yagna.git", rev = "2222cadeed58ecc44295092fcb0bc9ffba8a3722"}
+# Experimental: the fork's API adds NetworkInterface::VPN_CONNECT (= 2). No
+# member uses this entry; ya-runtime-sdk takes ya-runtime-api 0.6 from
+# crates.io, so the runtime matches the value as a plain i32.
+ya-runtime-api = { git = "https://github.com/scx1332/yagna-dev.git", rev = "33317bd57fec4efbc6678e666db4504e2d0282f4" }
 ya-client-model = { git = "https://github.com/golemfactory/ya-client.git", rev = "44746845a559d40faa2a81d41c6f663d38361286" }
 
 [profile.guest]
@@ -27,6 +31,8 @@ panic = "abort"
 fuse = { path = "third_party/fuse" }
 # Allow a per-device MTU; see third_party/virtio_net/README.md.
 virtio_net = { path = "third_party/virtio_net" }
+# Report a host close as such to the guest; see third_party/virtio_vsock/README.md.
+virtio_vsock = { path = "third_party/virtio_vsock" }
 # Prepared from a pinned checkout by `mise run openvmm-prepare`.
 virt_kvm = { path = "build/openvmm/vmm_core/virt_kvm" }
 kvm = { path = "build/openvmm/vm/kvm" }

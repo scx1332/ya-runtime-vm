@@ -10,6 +10,7 @@ mod openvmm_adapter;
 mod self_test;
 mod shared_dir;
 pub mod vmrt;
+mod vpn_connect;
 
 use bollard_stubs::models::ContainerConfig;
 use deploy::DeploymentMount;
@@ -460,6 +461,7 @@ pub async fn stop(runtime_data: Arc<Mutex<RuntimeData>>) -> Result<(), server::E
     }
     data.vm_rpc.take();
     data.ga.take();
+    data.vsock.take();
     quit_result
 }
 
@@ -470,7 +472,13 @@ fn offer(self_test_result: serde_json::Value) -> anyhow::Result<serde_json::Valu
         cpu.model.stepping, cpu.model.family, cpu.model.model
     );
 
-    let mut runtime_capabilities = vec!["inet", "vpn", "manifest-support", "start-entrypoint"];
+    let mut runtime_capabilities = vec![
+        "inet",
+        "vpn",
+        "manifest-support",
+        "start-entrypoint",
+        "vpn-connect",
+    ];
 
     let mut offer_template = serde_json::json!({
         "properties": {
@@ -513,6 +521,9 @@ pub async fn join_network(
     runtime_data: Arc<Mutex<RuntimeData>>,
     join: server::CreateNetwork,
 ) -> Result<ContainerEndpoint, server::ErrorResponse> {
+    if join.interface == vpn_connect::VPN_CONNECT {
+        return vpn_connect_endpoint(runtime_data, join).await;
+    }
     let hosts = join.hosts;
     let networks = join.networks;
     let iface = match server::NetworkInterface::from_i32(join.interface) {
@@ -560,6 +571,28 @@ pub async fn join_network(
     }
 
     Ok(endpoint)
+}
+
+/// `VPN_CONNECT` takes no networks and ignores hosts. It returns a Unix
+/// socket; each connection to it is one TCP connection opened by the guest
+/// agent to an address of the VPN interface (`ProxyOpen`/`ProxyResult`).
+async fn vpn_connect_endpoint(
+    runtime_data: Arc<Mutex<RuntimeData>>,
+    join: server::CreateNetwork,
+) -> Result<ContainerEndpoint, server::ErrorResponse> {
+    if !join.networks.is_empty() {
+        return Err(server::ErrorResponse::msg("VPN_CONNECT takes no networks"));
+    }
+    let mut data = runtime_data.lock().await;
+    data.ga().map_err(runtime_error)?;
+    let vsock = data
+        .vsock
+        .as_mut()
+        .ok_or_else(|| server::ErrorResponse::msg("Runtime not started"))?;
+    vsock
+        .connect_endpoint()
+        .map(ContainerEndpoint::UnixStream)
+        .map_err(|error| server::ErrorResponse::msg(format!("VPN connect socket: {error}")))
 }
 
 async fn normalize_path<P: AsRef<Path>>(path: P) -> anyhow::Result<PathBuf> {

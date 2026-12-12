@@ -14,7 +14,7 @@ const MIN_MTU_IPV6: u32 = 1280;
 // Values from the C init.
 const NET_MEM_DEFAULT: &str = "1048576";
 const NET_MEM_MAX: &str = "2097152";
-fn index(name: &str) -> Result<u32> {
+pub(super) fn index(name: &str) -> Result<u32> {
     Ok(
         fs::read_to_string(format!("/sys/class/net/{name}/ifindex"))?
             .trim()

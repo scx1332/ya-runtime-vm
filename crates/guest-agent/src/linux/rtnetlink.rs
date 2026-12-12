@@ -68,6 +68,76 @@ pub fn request(kind: u16, flags: u16, payload: &[u8]) -> Result<()> {
     let length = exchange(&packet(kind, flags | NLM_F_ACK as u16, payload), &mut reply)?;
     acknowledgement(&reply[..length])
 }
+/// Addresses currently assigned to one interface, from an RTM_GETADDR dump.
+pub fn addresses(index: u32) -> Result<Vec<core::net::IpAddr>> {
+    use linux_raw_sys::netlink::{IFA_ADDRESS, IFA_LOCAL, NLM_F_DUMP, NLMSG_DONE};
+    use linux_raw_sys::netlink::{RTM_GETADDR, RTM_NEWADDR};
+    let fd = net::socket_with(
+        AddressFamily::NETLINK,
+        SocketType::RAW,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
+    net::bind(&fd, &SocketAddrNetlink::new(0, 0))?;
+    net::connect(&fd, &SocketAddrNetlink::new(0, 0))?;
+    // ifaddrmsg with AF_UNSPEC: every family.
+    let message = packet(RTM_GETADDR as u16, NLM_F_DUMP as u16, &[0; 8]);
+    crate::ensure!(
+        net::send(&fd, &message, SendFlags::empty())? == message.len(),
+        "short netlink send"
+    );
+    let mut found = Vec::new();
+    let mut reply = vec![0; 16384];
+    loop {
+        let (length, total) = net::recv(&fd, &mut reply, RecvFlags::TRUNC)?;
+        crate::ensure!(length == total, "truncated netlink datagram");
+        let mut offset = 0;
+        while offset + 16 <= length {
+            let bytes = &reply[offset..length];
+            let size = u32::from_ne_bytes(bytes[..4].try_into()?) as usize;
+            crate::ensure!(size >= 16 && size <= bytes.len(), "invalid netlink message");
+            match u32::from(u16::from_ne_bytes(bytes[4..6].try_into()?)) {
+                NLMSG_DONE => return Ok(found),
+                NLMSG_ERROR => {
+                    acknowledgement(&bytes[..size])?;
+                    crate::bail!("unexpected netlink acknowledgement in dump");
+                }
+                // ifaddrmsg: family, prefix, flags, scope, then the index.
+                kind if kind == RTM_NEWADDR as u32
+                    && size >= 24
+                    && u32::from_ne_bytes(bytes[20..24].try_into()?) == index =>
+                {
+                    let family = bytes[16];
+                    let mut local: Option<core::net::IpAddr> = None;
+                    let mut attr = 24;
+                    while attr + 4 <= size {
+                        let len =
+                            usize::from(u16::from_ne_bytes(bytes[attr..attr + 2].try_into()?));
+                        crate::ensure!(len >= 4 && attr + len <= size, "invalid netlink attribute");
+                        let kind = u16::from_ne_bytes(bytes[attr + 2..attr + 4].try_into()?);
+                        let value = &bytes[attr + 4..attr + len];
+                        let address = match (family, value.len()) {
+                            (2, 4) => Some(<[u8; 4]>::try_from(value)?.into()),
+                            (10, 16) => Some(<[u8; 16]>::try_from(value)?.into()),
+                            _ => None,
+                        };
+                        // IFA_LOCAL is the local address; IFA_ADDRESS is the peer
+                        // on point-to-point links and the only one for IPv6.
+                        if kind == IFA_LOCAL as u16 {
+                            local = address.or(local);
+                        } else if kind == IFA_ADDRESS as u16 && local.is_none() {
+                            local = address;
+                        }
+                        attr += len.next_multiple_of(4);
+                    }
+                    found.extend(local);
+                }
+                _ => {}
+            }
+            offset += size.next_multiple_of(4);
+        }
+    }
+}
 /// Reads a u32 attribute of one link with RTM_GETLINK.
 pub fn link_u32(index: u32, kind: u16) -> Result<Option<u32>> {
     let mut payload = vec![0; 16];

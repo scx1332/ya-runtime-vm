@@ -49,6 +49,8 @@ pub struct RuntimeData {
     /// Set to the halt reason when the guest stops on its own, for example
     /// after its entrypoint exits. Readable without locking `RuntimeData`.
     pub halt: Option<tokio::sync::watch::Receiver<Option<String>>>,
+    /// OpenVMM's hybrid vsock socket while the VM runs, for VPN_CONNECT.
+    pub vsock: Option<crate::vpn_connect::GuestVsock>,
 }
 
 impl RuntimeData {
@@ -96,7 +98,8 @@ pub async fn start_vmrt(
     let vsock_base = temp_dir.join(format!("{}.sock", uid));
     let relay_listener = unix_socket::UnixListener::bind(&vsock_base)
         .context("binding embedded virtio-vsock relay")?;
-    let _relay_sock_cleanup = SocketPathCleanup(vsock_base.clone());
+    // Host-initiated connections (VPN_CONNECT) need the path while the VM runs.
+    let guest_vsock = crate::vpn_connect::GuestVsock::new(vsock_base.clone());
     let manager_sock = temp_dir.join(format!("{}.sock_{}", uid, GUEST_AGENT_VSOCK_PORT));
     let mut manager_listener = crate::local_socket::LocalListener::bind(&manager_sock)
         .with_context(|| format!("binding guest agent socket {}", manager_sock.display()))?;
@@ -198,6 +201,7 @@ pub async fn start_vmrt(
     data.runtime.replace(runtime);
     data.vm_rpc.replace(vm_rpc);
     data.ga.replace(ga);
+    data.vsock.replace(guest_vsock);
     let (halt_tx, halt_rx) = tokio::sync::watch::channel(None);
     data.halt.replace(halt_rx);
 
@@ -220,6 +224,7 @@ pub async fn start_vmrt(
                     let mut data = runtime_data_for_halt.lock().await;
                     data.ga.take();
                     data.vm_rpc.take();
+                    data.vsock.take();
                     data.runtime.take()
                 };
                 if let Some(mut worker) = worker {
