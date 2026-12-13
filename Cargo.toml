@@ -16,6 +16,12 @@ ya-runtime-sdk = { git = "https://github.com/golemfactory/ya-runtime-sdk.git", r
 ya-runtime-api = { git = "https://github.com/golemfactory/yagna.git", rev = "2222cadeed58ecc44295092fcb0bc9ffba8a3722"}
 ya-client-model = { git = "https://github.com/golemfactory/ya-client.git", rev = "44746845a559d40faa2a81d41c6f663d38361286" }
 
+# OpenVMM builds with panic = "abort" and does not expect unwinding: a panic in
+# a device task ends the device thread, and the VM runs on without its devices.
+# Exiting lets the exe-unit see the activity fail; the SDK logs the panic first.
+[profile.release]
+panic = "abort"
+
 [profile.guest]
 inherits = "release"
 lto = "fat"
