@@ -11,6 +11,7 @@
 //! cached poll. Guest to client the bytes stay raw: the guest's FIN becomes
 //! `shutdown(SHUT_WR)` of the client's socket, a guest that shuts down both
 //! ways (the target reset) a full close of it.
+use crate::socket_dir::SocketDir;
 use futures::io::{AsyncReadExt, AsyncWriteExt};
 use pal_async::{
     DefaultDriver, DefaultPool,
@@ -42,20 +43,38 @@ const CHUNK_HEADER: usize = 4;
 /// Work per wakeup before a busy relay yields to other tasks.
 const ROUNDS: usize = 16;
 
-/// The VM's hybrid vsock socket, which host-initiated connections need while
-/// the VM runs, and the VPN_CONNECT listener once requested. Dropping it
-/// removes both paths and stops accepting.
+/// OpenVMM's hybrid vsock socket in the VM's [`SocketDir`]. OpenVMM sends the
+/// guest's connections to host port P to `vsock_P`, so no other socket there
+/// may be named like that.
+const BASE: &str = "vsock";
+const CONNECT: &str = "vpn-connect";
+
+/// The VM's socket directory with the hybrid vsock socket, which
+/// host-initiated connections need while the VM runs, and the VPN_CONNECT
+/// listener once requested. Dropping it stops accepting and removes the
+/// directory with all sockets in it.
 pub struct GuestVsock {
     base: PathBuf,
     listener: Option<(PathBuf, tokio::task::JoinHandle<()>)>,
+    dir: SocketDir,
 }
 
 impl GuestVsock {
-    pub fn new(base: PathBuf) -> Self {
+    pub fn new(dir: SocketDir) -> Self {
         Self {
-            base,
+            base: dir.join(BASE),
             listener: None,
+            dir,
         }
+    }
+
+    pub fn base(&self) -> &Path {
+        &self.base
+    }
+
+    /// Where OpenVMM sends the guest's connections to host port `port`.
+    pub fn guest_port(&self, port: u32) -> PathBuf {
+        self.dir.join(&format!("{BASE}_{port}"))
     }
 
     /// The VPN_CONNECT socket path; the listener starts on the first call.
@@ -63,9 +82,9 @@ impl GuestVsock {
         if let Some((path, _)) = &self.listener {
             return Ok(path.clone());
         }
-        // Not `<base>_<n>`: OpenVMM sends guest connections to such paths.
-        let path = self.base.with_extension("vpn-connect.sock");
+        let path = self.dir.join(CONNECT);
         let listener = UnixListener::bind(&path)?;
+        // The directory already keeps other users out; this is a second layer.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -82,17 +101,10 @@ impl GuestVsock {
 
 impl Drop for GuestVsock {
     fn drop(&mut self) {
-        let listener = self.listener.take().map(|(path, task)| {
+        if let Some((_, task)) = self.listener.take() {
             task.abort();
-            path
-        });
-        for path in [Some(self.base.clone()), listener].into_iter().flatten() {
-            if let Err(error) = std::fs::remove_file(&path)
-                && error.kind() != io::ErrorKind::NotFound
-            {
-                log::warn!("failed to remove socket {}: {error}", path.display());
-            }
         }
+        // `dir` is dropped next and removes the sockets.
     }
 }
 
@@ -177,6 +189,10 @@ impl Pipe {
     fn is_empty(&self) -> bool {
         self.start == self.end
     }
+    /// No room for another chunk until the buffer has been flushed.
+    fn chunks_full(&self) -> bool {
+        self.end + CHUNK_HEADER >= BUFFER
+    }
     fn buf(&mut self) -> &mut [u8] {
         self.buf
             .get_or_insert_with(|| vec![0; BUFFER].into_boxed_slice())
@@ -209,7 +225,7 @@ impl Pipe {
         cx: &mut Context<'_>,
         from: &mut PolledSocket<UnixStream>,
     ) -> Poll<io::Result<bool>> {
-        if self.eof || self.end + CHUNK_HEADER >= BUFFER {
+        if self.eof || self.chunks_full() {
             return Poll::Ready(Ok(false));
         }
         let at = self.end;
@@ -267,8 +283,8 @@ impl Pipe {
     }
 }
 
-/// HUP on a socket whose reads already returned EOF: the peer closed both
-/// directions, not just its write side. Checked now with poll(2): pal_async
+/// HUP: the peer closed both directions; after a half-close, reads return EOF
+/// but there is no HUP. Checked now with poll(2): pal_async
 /// readiness is cached and its first poll_ready returns Pending, which would
 /// turn an abort into a half-close. poll_ready still arms the wakeup.
 fn hung_up(cx: &mut Context<'_>, socket: &mut PolledSocket<UnixStream>) -> bool {
@@ -319,9 +335,15 @@ impl Relay {
                     Poll::Pending => {}
                 }
                 // A close before the guest's EOF is an abort; a half-close is
-                // not. What the client sent before it still goes out if the
-                // vsock takes it now.
-                if self.up.eof && !self.down.shut && hung_up(cx, &mut self.client) {
+                // not. Checked at the client's EOF, and while the buffer is
+                // full: if the guest stopped reading, the relay still ends now,
+                // and OpenVMM passes the abort on once the guest reads again.
+                // What the client sent before it still goes out if the vsock
+                // takes it now.
+                if (self.up.eof || self.up.chunks_full())
+                    && !self.down.shut
+                    && hung_up(cx, &mut self.client)
+                {
                     let _ = self.up.flush(cx, &mut self.vsock);
                     return Poll::Ready(());
                 }
@@ -453,10 +475,8 @@ mod tests {
     /// Half-close both ways, and abort both ways, as yagna and the agent see it.
     #[tokio::test(flavor = "multi_thread")]
     async fn half_close_and_abort() {
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().join("vm.sock");
-        let agents = fake_vsock(&base);
-        let mut vsock = GuestVsock::new(base);
+        let mut vsock = GuestVsock::new(SocketDir::create().unwrap());
+        let agents = fake_vsock(vsock.base());
         let path = vsock.connect_endpoint().unwrap();
         tokio::task::spawn_blocking(move || {
             let connect = || {
@@ -494,6 +514,39 @@ mod tests {
             assert_eq!(chunks(&mut agent), (b"y".to_vec(), true));
             drop(client);
             assert_eq!(read_all(&mut agent), b"");
+
+            // A guest that stopped reading: the client writes until all buffers
+            // are full. Its close is still an abort, its FIN still is not.
+            let fill = |mut client: &StdStream| {
+                client.set_nonblocking(true).unwrap();
+                let (block, mut sent, mut idle) = (vec![7; 64 * 1024], 0, 0);
+                while idle < 20 {
+                    match client.write(&block) {
+                        Ok(n) => (sent, idle) = (sent + n, 0),
+                        Err(_) => {
+                            idle += 1;
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                }
+                client.set_nonblocking(false).unwrap();
+                sent
+            };
+            let (client, mut agent) = connect();
+            fill(&client);
+            drop(client);
+            let closed = (0..300).any(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                hung_up(&agent)
+            });
+            assert!(closed, "the abort did not reach the agent's socket");
+            assert!(!chunks(&mut agent).1);
+            let (client, mut agent) = connect();
+            let sent = fill(&client);
+            client.shutdown(Shutdown::Write).unwrap();
+            let (data, fin) = chunks(&mut agent);
+            assert_eq!((data.len(), fin), (sent, true));
+            assert!(data.iter().all(|&byte| byte == 7));
 
             // The guest closes both ways (the target reset): the bytes it sent,
             // then a full close of the client's socket.

@@ -49,7 +49,8 @@ pub struct RuntimeData {
     /// Set to the halt reason when the guest stops on its own, for example
     /// after its entrypoint exits. Readable without locking `RuntimeData`.
     pub halt: Option<tokio::sync::watch::Receiver<Option<String>>>,
-    /// OpenVMM's hybrid vsock socket while the VM runs, for VPN_CONNECT.
+    /// The VM's socket directory, with OpenVMM's hybrid vsock socket for
+    /// VPN_CONNECT, while the VM runs.
     pub vsock: Option<crate::vpn_connect::GuestVsock>,
 }
 
@@ -87,20 +88,20 @@ pub async fn start_vmrt(
     emitter: EventEmitter,
 ) -> anyhow::Result<Option<serialize::json::Value>> {
     let runtime_dir = runtime_dir().or_err("Unable to resolve current directory")?;
-    let temp_dir = std::env::temp_dir();
-    let uid = uuid::Uuid::new_v4().simple().to_string();
 
     let mut data = runtime_data.lock().await;
     let deployment = data.deployment.clone().or_err("Missing deployment data")?;
 
+    // The VM's sockets live in a directory only this user can enter. Host-
+    // initiated connections (VPN_CONNECT) need it while the VM runs; dropping
+    // `guest_vsock` removes it, also on the errors below.
+    let guest_vsock = crate::vpn_connect::GuestVsock::new(crate::socket_dir::SocketDir::create()?);
     // Guest-initiated connections to host port P are relayed by OpenVMM to
     // <base_path>_P. The backend runs in this process, without vhost-vsock.
-    let vsock_base = temp_dir.join(format!("{}.sock", uid));
+    let vsock_base = guest_vsock.base().to_owned();
     let relay_listener = unix_socket::UnixListener::bind(&vsock_base)
         .context("binding embedded virtio-vsock relay")?;
-    // Host-initiated connections (VPN_CONNECT) need the path while the VM runs.
-    let guest_vsock = crate::vpn_connect::GuestVsock::new(vsock_base.clone());
-    let manager_sock = temp_dir.join(format!("{}.sock_{}", uid, GUEST_AGENT_VSOCK_PORT));
+    let manager_sock = guest_vsock.guest_port(GUEST_AGENT_VSOCK_PORT);
     let mut manager_listener = crate::local_socket::LocalListener::bind(&manager_sock)
         .with_context(|| format!("binding guest agent socket {}", manager_sock.display()))?;
     let _manager_sock_cleanup = SocketPathCleanup(manager_sock.clone());

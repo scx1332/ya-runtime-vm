@@ -9,6 +9,7 @@ pub mod network_mtu;
 mod openvmm_adapter;
 mod self_test;
 mod shared_dir;
+mod socket_dir;
 pub mod vmrt;
 mod vpn_connect;
 
@@ -421,6 +422,8 @@ pub async fn stop(runtime_data: Arc<Mutex<RuntimeData>>) -> Result<(), server::E
     log::debug!("got shutdown");
     let mut data = runtime_data.lock().await;
     let mut runtime = data.runtime().ok();
+    // Dropped on every return below: removes the VM's socket directory.
+    let _vsock = data.vsock.take();
 
     let quit_result = match (data.halted(), data.ga(), data.halt.clone()) {
         (Some(reason), ..) => {
@@ -461,7 +464,6 @@ pub async fn stop(runtime_data: Arc<Mutex<RuntimeData>>) -> Result<(), server::E
     }
     data.vm_rpc.take();
     data.ga.take();
-    data.vsock.take();
     quit_result
 }
 

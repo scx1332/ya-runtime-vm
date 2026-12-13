@@ -31,7 +31,7 @@ struct RaiiDir(PathBuf);
 
 impl RaiiDir {
     pub fn create(path: PathBuf) -> std::io::Result<Self> {
-        std::fs::create_dir(&path)?;
+        crate::socket_dir::create_private(&path)?;
         Ok(Self(path))
     }
 }
