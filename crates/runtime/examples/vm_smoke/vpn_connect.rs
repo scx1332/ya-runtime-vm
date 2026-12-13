@@ -230,11 +230,39 @@ fn connection_checks(proxy: &Proxy, mib: u64) -> anyhow::Result<()> {
         "VPN_CONNECT_BULK_OK: {mib} MiB each way, checksummed; upload {up:.1} MiB/s, download {down:.1} MiB/s"
     );
 
+    // Clients that stop reading while the target sends, and fill the upload
+    // to it, which it never reads; then they close. The agent resets these
+    // targets and frees their slots, which the limit check below needs.
+    let endless = [&b"D"[..], &(1u64 << 40).to_le_bytes()].concat();
+    let stalled = (0..32)
+        .map(|_| proxy.command(&endless))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    for stream in &stalled {
+        stream.set_nonblocking(true)?;
+        while (&*stream).write(&[0; 65536]).is_ok() {}
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    drop(stalled);
+
     // 64 connections at once; the 65th is refused with EAGAIN. The agent
-    // frees a slot just after the host sees the close; let earlier ones go.
-    std::thread::sleep(Duration::from_millis(200));
+    // frees a slot just after the host sees the close; wait for earlier ones.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let hold = || loop {
+        match proxy.raw(&proxy_frame(&open_to(VM, PORT))?)? {
+            (mut stream, ProxyResult::Connected { .. }) => {
+                stream.write_all(b"H")?;
+                return anyhow::Ok(stream);
+            }
+            (_, result)
+                if errno(result) == Some(libc::EAGAIN as u32) && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            (_, result) => bail!("tcp-server connect: {result:?}"),
+        }
+    };
     let held = std::thread::scope(|s| {
-        let opens: Vec<_> = (0..64).map(|_| s.spawn(|| proxy.command(b"H"))).collect();
+        let opens: Vec<_> = (0..64).map(|_| s.spawn(hold)).collect();
         opens
             .into_iter()
             .map(|t| t.join().unwrap())
@@ -255,17 +283,9 @@ fn connection_checks(proxy: &Proxy, mib: u64) -> anyhow::Result<()> {
         ensure!(Instant::now() < deadline, "slots were not released");
         std::thread::sleep(Duration::from_millis(20));
     }
-    println!("VPN_CONNECT_LIMIT_OK: 64 open, the 65th got EAGAIN, slots released after close");
-
-    // Clients that stop reading while the guest sends, then close: OpenVMM
-    // still holds guest bytes for these relays, and closing their vsock
-    // under them would make its vsock device panic.
-    let endless = [&b"D"[..], &(1u64 << 40).to_le_bytes()].concat();
-    let stalled = (0..32)
-        .map(|_| proxy.command(&endless))
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    std::thread::sleep(Duration::from_millis(500));
-    drop(stalled);
+    println!(
+        "VPN_CONNECT_LIMIT_OK: 64 open after 32 stalled closes, the 65th got EAGAIN, slots released after close"
+    );
 
     // Host abort: closing before EOF resets the target.
     drop(proxy.command(b"A\x02")?);
@@ -301,7 +321,7 @@ fn connection_checks(proxy: &Proxy, mib: u64) -> anyhow::Result<()> {
         "write after target reset: {error}"
     );
     println!(
-        "VPN_CONNECT_RESET_OK: 32 stalled downloads closed; host close -> target {outcome}; after half-close -> {late}; target RST -> host EOF, write {:?}",
+        "VPN_CONNECT_RESET_OK: host close -> target {outcome}; after half-close -> {late}; target RST -> host EOF, write {:?}",
         error.kind()
     );
     Ok(())

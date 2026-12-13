@@ -31,8 +31,11 @@ const BUFFER: usize = 64 * 1024;
 const HEADER_TIMEOUT_MS: u64 = 30_000;
 const ACCEPTS_PER_EVENT: usize = 16;
 
-fn token(slot: usize, tcp: bool) -> u64 {
-    ((1 + 2 * slot as u64 + u64::from(tcp)) << 2) | TAG
+/// The high half is the connection's number: events that one epoll_wait
+/// returned for a connection ended while handling them must not reach the
+/// next connection in its slot.
+fn token(slot: usize, id: u32, tcp: bool) -> u64 {
+    (u64::from(id) << 32) | ((1 + 2 * slot as u64 + u64::from(tcp)) << 2) | TAG
 }
 pub fn now_ms() -> u64 {
     let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
@@ -194,6 +197,8 @@ struct Conn {
     /// The host closed the vsock (RDHUP, HUP or ERR).
     host_closed: bool,
     registered: [EventFlags; 2],
+    /// In the high half of its epoll tokens, see [`token`].
+    id: u32,
 }
 
 /// How a connection ends.
@@ -207,6 +212,7 @@ enum End {
 pub struct Proxy {
     listener: File,
     conns: Vec<Option<Conn>>,
+    next_id: u32,
 }
 
 impl Proxy {
@@ -227,6 +233,7 @@ impl Proxy {
         Ok(Self {
             listener: fd.into(),
             conns: (0..PROXY_MAX_CONNECTIONS).map(|_| None).collect(),
+            next_id: 0,
         })
     }
 
@@ -255,11 +262,15 @@ impl Proxy {
         if token == LISTENER {
             return self.accept(poll);
         }
-        let index = (token >> 2) - 1;
+        let index = ((token & 0xffff_ffff) >> 2) - 1;
         let slot = (index / 2) as usize;
         let Some(Some(conn)) = self.conns.get_mut(slot) else {
             return;
         };
+        // Left from the slot's previous connection.
+        if conn.id != (token >> 32) as u32 {
+            return;
+        }
         let vsock = index & 1 == 0;
         if vsock && flags.intersects(EventFlags::RDHUP | EventFlags::HUP | EventFlags::ERR) {
             conn.host_closed = true;
@@ -302,7 +313,9 @@ impl Proxy {
                 down: Pipe::default(),
                 host_closed: false,
                 registered: [EventFlags::empty(); 2],
+                id: self.next_id,
             });
+            self.next_id = self.next_id.wrapping_add(1);
             self.progress(poll, slot);
         }
     }
@@ -539,7 +552,7 @@ impl Conn {
                     None => continue,
                 },
             };
-            let data = EventData::new_u64(token(slot, index == 1));
+            let data = EventData::new_u64(token(slot, self.id, index == 1));
             match (self.registered[index].is_empty(), flags.is_empty()) {
                 (true, true) => {}
                 (true, false) => epoll::add(poll, fd, data, flags)?,

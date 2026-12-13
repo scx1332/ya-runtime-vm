@@ -8,19 +8,19 @@ license = "MIT"
 publish = false
 
 [dependencies]
-vm_resource = { git = "https://github.com/microsoft/openvmm.git", rev = "8a150698f4b8e39344f4c7099b53e20b5d54f72e" }
-inspect = { git = "https://github.com/microsoft/openvmm.git", rev = "8a150698f4b8e39344f4c7099b53e20b5d54f72e" }
-inspect_counters = { git = "https://github.com/microsoft/openvmm.git", rev = "8a150698f4b8e39344f4c7099b53e20b5d54f72e" }
-net_backend = { git = "https://github.com/microsoft/openvmm.git", rev = "8a150698f4b8e39344f4c7099b53e20b5d54f72e" }
-net_backend_resources = { git = "https://github.com/microsoft/openvmm.git", rev = "8a150698f4b8e39344f4c7099b53e20b5d54f72e" }
-pal_async = { git = "https://github.com/microsoft/openvmm.git", rev = "8a150698f4b8e39344f4c7099b53e20b5d54f72e" }
-task_control = { git = "https://github.com/microsoft/openvmm.git", rev = "8a150698f4b8e39344f4c7099b53e20b5d54f72e" }
-virtio = { git = "https://github.com/microsoft/openvmm.git", rev = "8a150698f4b8e39344f4c7099b53e20b5d54f72e" }
-virtio_resources = { git = "https://github.com/microsoft/openvmm.git", rev = "8a150698f4b8e39344f4c7099b53e20b5d54f72e" }
-guestmem = { git = "https://github.com/microsoft/openvmm.git", rev = "8a150698f4b8e39344f4c7099b53e20b5d54f72e" }
-vmcore = { git = "https://github.com/microsoft/openvmm.git", rev = "8a150698f4b8e39344f4c7099b53e20b5d54f72e" }
-open_enum = { git = "https://github.com/microsoft/openvmm.git", rev = "8a150698f4b8e39344f4c7099b53e20b5d54f72e" }
-tracelimit = { git = "https://github.com/microsoft/openvmm.git", rev = "8a150698f4b8e39344f4c7099b53e20b5d54f72e" }
+vm_resource = { git = "https://github.com/scx1332/openvmm.git", rev = "f585612c288e1d4840242549d04c305a8c3bc749" }
+inspect = { git = "https://github.com/scx1332/openvmm.git", rev = "f585612c288e1d4840242549d04c305a8c3bc749" }
+inspect_counters = { git = "https://github.com/scx1332/openvmm.git", rev = "f585612c288e1d4840242549d04c305a8c3bc749" }
+net_backend = { git = "https://github.com/scx1332/openvmm.git", rev = "f585612c288e1d4840242549d04c305a8c3bc749" }
+net_backend_resources = { git = "https://github.com/scx1332/openvmm.git", rev = "f585612c288e1d4840242549d04c305a8c3bc749" }
+pal_async = { git = "https://github.com/scx1332/openvmm.git", rev = "f585612c288e1d4840242549d04c305a8c3bc749" }
+task_control = { git = "https://github.com/scx1332/openvmm.git", rev = "f585612c288e1d4840242549d04c305a8c3bc749" }
+virtio = { git = "https://github.com/scx1332/openvmm.git", rev = "f585612c288e1d4840242549d04c305a8c3bc749" }
+virtio_resources = { git = "https://github.com/scx1332/openvmm.git", rev = "f585612c288e1d4840242549d04c305a8c3bc749" }
+guestmem = { git = "https://github.com/scx1332/openvmm.git", rev = "f585612c288e1d4840242549d04c305a8c3bc749" }
+vmcore = { git = "https://github.com/scx1332/openvmm.git", rev = "f585612c288e1d4840242549d04c305a8c3bc749" }
+open_enum = { git = "https://github.com/scx1332/openvmm.git", rev = "f585612c288e1d4840242549d04c305a8c3bc749" }
+tracelimit = { git = "https://github.com/scx1332/openvmm.git", rev = "f585612c288e1d4840242549d04c305a8c3bc749" }
 
 anyhow = "1.0"
 async-trait = "0.1"
@@ -31,10 +31,10 @@ zerocopy = { version = "0.8.25", features = ["derive"] }
 
 [dev-dependencies]
 futures = "0.3.31"
-mesh = { git = "https://github.com/microsoft/openvmm.git", rev = "8a150698f4b8e39344f4c7099b53e20b5d54f72e" }
-pal_event = { git = "https://github.com/microsoft/openvmm.git", rev = "8a150698f4b8e39344f4c7099b53e20b5d54f72e" }
+mesh = { git = "https://github.com/scx1332/openvmm.git", rev = "f585612c288e1d4840242549d04c305a8c3bc749" }
+pal_event = { git = "https://github.com/scx1332/openvmm.git", rev = "f585612c288e1d4840242549d04c305a8c3bc749" }
 parking_lot = "0.12"
-test_with_tracing = { git = "https://github.com/microsoft/openvmm.git", rev = "8a150698f4b8e39344f4c7099b53e20b5d54f72e" }
+test_with_tracing = { git = "https://github.com/scx1332/openvmm.git", rev = "f585612c288e1d4840242549d04c305a8c3bc749" }
 
 # Upstream workspace setting, needed by the vendored tests.
 [lints.clippy]

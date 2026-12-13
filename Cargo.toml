@@ -29,7 +29,7 @@ strip = "symbols"
 panic = "abort"
 
 # Apply the bounded decoder to every OpenVMM FUSE consumer, including virtiofs.
-[patch."https://github.com/microsoft/openvmm.git"]
+[patch."https://github.com/scx1332/openvmm.git"]
 fuse = { path = "third_party/fuse" }
 # Allow a per-device MTU; see third_party/virtio_net/README.md.
 virtio_net = { path = "third_party/virtio_net" }

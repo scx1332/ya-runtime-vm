@@ -5,13 +5,14 @@
 //! The client sends `ProxyOpen`, reads `ProxyResult`, then both sides send
 //! raw bytes. `shutdown(SHUT_WR)` on the client's socket is its FIN; closing
 //! it before reading EOF is an abort. Toward the agent the relay sends the
-//! client's bytes in chunks ([`PROXY_PORT`]) and the FIN as an empty chunk.
-//! To abort it ends the stream without one, and closes the vsock only once
-//! the guest's side has ended too ([`linger`]): the guest then learns of an
-//! abort from the stream itself, not from vsock SHUTDOWN flags, which OpenVMM
-//! derives from a cached poll. Guest to client the bytes stay raw: the guest's
-//! FIN becomes `shutdown(SHUT_WR)` of the client's socket, a guest that shuts
-//! down both ways (the target reset) a full close of it.
+//! client's bytes in chunks ([`PROXY_PORT`]) and the FIN as an empty chunk,
+//! and closes the vsock to abort: the guest then learns of an abort from the
+//! stream itself, not from vsock SHUTDOWN flags, which OpenVMM derives from a
+//! cached poll. OpenVMM may still hold guest bytes for a vsock closed so; it
+//! then resets the guest's connection (this needs the pinned OpenVMM fork,
+//! see `patches/openvmm/README.md`). Guest to client the bytes stay raw: the
+//! guest's FIN becomes `shutdown(SHUT_WR)` of the client's socket, a guest
+//! that shuts down both ways (the target reset) a full close of it.
 use crate::socket_dir::SocketDir;
 use futures::io::{AsyncReadExt, AsyncWriteExt};
 use pal_async::{
@@ -36,9 +37,7 @@ use ya_vm_agent_protocol::{PROXY_PORT, ProxyResult};
 /// `NetworkInterface::VPN_CONNECT` in yagna's runtime API. The API crate
 /// that ya-runtime-sdk pulls in predates the value; the field is a plain i32.
 pub const VPN_CONNECT: i32 = 2;
-/// Relays open at once, lingering ones included; more are refused with
-/// EAGAIN, like the agent's 64. A relay lingers only while its agent
-/// connection is open, so lingering and live relays share the agent's 64.
+/// Relays open at once; more are refused with EAGAIN, like the agent's 64.
 const MAX_RELAYS: usize = 128;
 const BUFFER: usize = 64 * 1024;
 /// Length prefix of a chunk toward the agent.
@@ -176,31 +175,7 @@ async fn relay(client: UnixStream, base: &Path, driver: &DefaultDriver) -> io::R
         guest_reset: false,
     };
     poll_fn(|cx| relay.poll(cx)).await;
-    if !relay.down.eof {
-        // An abort: the client goes now, the vsock once OpenVMM is done.
-        drop(relay.client);
-        linger(relay.vsock, relay.down.buf()).await;
-    }
     Ok(())
-}
-
-/// Ends the stream to the agent without a FIN, then reads and drops what
-/// arrives until OpenVMM ends the stream from the guest's side, and only then
-/// closes the socket.
-///
-/// The guest may still be sending. Once a write found this socket full,
-/// OpenVMM keeps the rest of the guest's bytes; if the socket is closed before
-/// it has written them, it queues a reset without removing the connection, and
-/// its vsock device panics on that reset (virtio_vsock, connections.rs). A
-/// half-close is safe: OpenVMM passes it on as the end of the stream, the
-/// agent resets the target and closes, and OpenVMM shuts down its own side,
-/// after which it writes no more. A guest that has stopped reading gets the
-/// half-close only once it reads again. There is no timeout: no close is safe
-/// while the guest may still send, and the relay lingers only while its agent
-/// connection is open, which the agent's limit already counts.
-async fn linger(mut vsock: PolledSocket<UnixStream>, buf: &mut [u8]) {
-    let _ = vsock.get().shutdown(Shutdown::Write);
-    while vsock.read(buf).await.is_ok_and(|n| n > 0) {}
 }
 
 #[derive(Default)]
@@ -349,8 +324,7 @@ struct Relay {
 }
 
 impl Relay {
-    /// Ready when the relay is over. Unless the guest ended the stream, the
-    /// vsock then lingers until it does ([`linger`]).
+    /// Ready when the relay is over; dropping both sockets then closes them.
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         for _ in 0..ROUNDS {
             let mut progress = false;
@@ -364,9 +338,10 @@ impl Relay {
                 }
                 // A close before the guest's EOF is an abort; a half-close is
                 // not. Checked at the client's EOF, and while the buffer is
-                // full: if the guest stopped reading, the client is still
-                // released now, and OpenVMM passes the abort on once the guest
-                // reads again.
+                // full: if the guest stopped reading, the relay still ends now.
+                // OpenVMM then resets the guest's connection once guest bytes
+                // for it cannot be written, or passes the end of the stream on
+                // once the guest reads again.
                 // What the client sent before it still goes out if the vsock
                 // takes it now.
                 if (self.up.eof || self.up.chunks_full())
@@ -564,28 +539,16 @@ mod tests {
                 client.set_nonblocking(false).unwrap();
                 sent
             };
-            // The stream ends without a FIN, but the socket stays open, and
-            // takes what the guest sends, until the guest closes its side.
+            // The vsock closes although the guest's side is still open.
             let (client, mut agent) = connect();
             fill(&client);
             drop(client);
-            let stream = read_all(&mut agent);
-            assert!(!chunks(&mut &stream[..]).1);
-            let until = std::time::Instant::now() + Duration::from_secs(3);
-            while std::time::Instant::now() < until {
-                (&agent).write_all(&[1; 64 * 1024]).unwrap();
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            assert!(
-                !hung_up(&agent),
-                "the vsock closed while the guest's side is open"
-            );
-            agent.shutdown(Shutdown::Write).unwrap();
-            let closed = (0..100).any(|_| {
+            let closed = (0..300).any(|_| {
                 std::thread::sleep(Duration::from_millis(10));
                 hung_up(&agent)
             });
-            assert!(closed, "the vsock is still open after the guest closed");
+            assert!(closed, "the abort did not reach the agent's socket");
+            assert!(!chunks(&mut agent).1);
             let (client, mut agent) = connect();
             let sent = fill(&client);
             client.shutdown(Shutdown::Write).unwrap();

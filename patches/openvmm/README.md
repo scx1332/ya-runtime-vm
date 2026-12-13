@@ -1,7 +1,11 @@
 # OpenVMM KVM CPUID override
 
-The runtime uses OpenVMM **0.4.0**, pinned to commit
-`8a150698f4b8e39344f4c7099b53e20b5d54f72e`. The `virt_kvm` backend and its small
+The runtime uses OpenVMM **0.4.0** from the fork named in
+[config.toml](config.toml), pinned to commit
+`f585612c288e1d4840242549d04c305a8c3bc749`: upstream commit
+`8a150698f4b8e39344f4c7099b53e20b5d54f72e` (tag `openvmm-v0.4.0`) plus one fix in
+`virtio_vsock`, which panicked when the host closed a relayed socket that still
+had guest data buffered. The `virt_kvm` backend and its small
 `kvm` ioctl wrapper are overridden from a generated checkout; their Rust sources
 are not copied into this repository.
 The existing FUSE and virtio-net overrides remain under `third_party/`.
