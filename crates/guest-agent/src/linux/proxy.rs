@@ -3,6 +3,13 @@
 //! interface. It runs on the reactor's thread with bounded work per event
 //! (one read of at most 64 KiB and one buffer of writes per direction), so
 //! bulk transfers cannot delay process control or exit reports for long.
+//!
+//! Host to guest the bytes come in chunks ([`ya_vm_agent_protocol::PROXY_PORT`]):
+//! an empty chunk is the host's FIN, and the end of the vsock stream before
+//! it, or before the target's FIN is passed on, is an abort. The vsock
+//! SHUTDOWN flags carry nothing else. Guest to host the bytes are raw:
+//! shutdown(SHUT_WR) passes the target's FIN on, shutting down both ways its
+//! reset.
 use super::io::File;
 use alloc::{boxed::Box, vec::Vec};
 use core::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -38,7 +45,7 @@ struct Pipe {
     buf: Option<Box<[u8]>>,
     start: usize,
     end: usize,
-    /// The source reached EOF.
+    /// The source reached EOF (host to target: the host's FIN).
     eof: bool,
     /// EOF was passed on to the sink with shutdown(SHUT_WR).
     shut: bool,
@@ -73,6 +80,20 @@ impl Pipe {
         }
         Ok(())
     }
+    /// One read of host bytes, if there is room.
+    fn fill_from_host(&mut self, from: &File, chunks: &mut Chunks) -> Result<Read, Errno> {
+        if !self.wants_read() {
+            return Ok(Read::Blocked);
+        }
+        let end = self.end;
+        let read = chunks.read(from, &mut self.buf()[end..])?;
+        match read {
+            Read::Data(n) => self.end += n,
+            Read::Fin => self.eof = true,
+            Read::End | Read::Blocked => {}
+        }
+        Ok(read)
+    }
     /// Writes until empty or the sink would block.
     fn flush(&mut self, to: &File) -> Result<(), Errno> {
         while self.start < self.end {
@@ -88,6 +109,64 @@ impl Pipe {
             (self.start, self.end) = (0, 0);
         }
         Ok(())
+    }
+}
+
+/// Reads the host's chunks: a little-endian u32 length, then that many
+/// bytes; length 0 is the FIN.
+#[derive(Default)]
+struct Chunks {
+    header: [u8; 4],
+    have: usize,
+    /// Bytes of the current chunk not read yet.
+    left: usize,
+}
+
+#[derive(Debug, PartialEq)]
+enum Read {
+    Data(usize),
+    Fin,
+    /// The vsock stream ended (or broke) before the FIN.
+    End,
+    Blocked,
+}
+
+impl Chunks {
+    /// At most one chunk header and one read of data into `buf`.
+    fn read(&mut self, from: &File, buf: &mut [u8]) -> Result<Read, Errno> {
+        loop {
+            if self.left == 0 {
+                match rustix::io::read(from, &mut self.header[self.have..]) {
+                    Ok(0) => return Ok(Read::End),
+                    Ok(n) => self.have += n,
+                    Err(Errno::AGAIN) => return Ok(Read::Blocked),
+                    Err(Errno::INTR) => continue,
+                    Err(e) => return Err(e),
+                }
+                if self.have < 4 {
+                    continue;
+                }
+                self.have = 0;
+                self.left = u32::from_le_bytes(self.header) as usize;
+                if self.left == 0 {
+                    return Ok(Read::Fin);
+                }
+            }
+            let want = buf.len().min(self.left);
+            if want == 0 {
+                return Ok(Read::Blocked);
+            }
+            match rustix::io::read(from, &mut buf[..want]) {
+                Ok(0) => return Ok(Read::End),
+                Ok(n) => {
+                    self.left -= n;
+                    return Ok(Read::Data(n));
+                }
+                Err(Errno::AGAIN) => return Ok(Read::Blocked),
+                Err(Errno::INTR) => {}
+                Err(e) => return Err(e),
+            }
+        }
     }
 }
 
@@ -107,10 +186,13 @@ struct Conn {
     header: [u8; 4 + PROXY_MAX_FRAME],
     have: usize,
     deadline: Option<u64>,
+    chunks: Chunks,
     /// Host to target.
     up: Pipe,
     /// Target to host; starts with the ProxyResult frame.
     down: Pipe,
+    /// The host closed the vsock (RDHUP, HUP or ERR).
+    host_closed: bool,
     registered: [EventFlags; 2],
 }
 
@@ -138,7 +220,9 @@ impl Proxy {
         // Accepted connections inherit the buffer size; see VSOCK_BUFFER.
         super::set_vsock_buffer_size(&fd, super::VSOCK_BUFFER)?;
         net::bind(&fd, &super::vsock_address(u32::MAX, PROXY_PORT))?;
-        net::listen(&fd, 16)?;
+        // The host may open all its connections at once; a full backlog
+        // refuses the rest before the agent sees them.
+        net::listen(&fd, PROXY_MAX_CONNECTIONS as i32)?;
         epoll::add(poll, &fd, EventData::new_u64(LISTENER), EventFlags::IN)?;
         Ok(Self {
             listener: fd.into(),
@@ -167,14 +251,20 @@ impl Proxy {
         }
     }
 
-    pub fn event(&mut self, poll: &OwnedFd, token: u64) {
+    pub fn event(&mut self, poll: &OwnedFd, token: u64, flags: EventFlags) {
         if token == LISTENER {
             return self.accept(poll);
         }
-        let slot = (((token >> 2) - 1) / 2) as usize;
-        if self.conns.get(slot).is_some_and(Option::is_some) {
-            self.progress(poll, slot);
+        let index = (token >> 2) - 1;
+        let slot = (index / 2) as usize;
+        let Some(Some(conn)) = self.conns.get_mut(slot) else {
+            return;
+        };
+        let vsock = index & 1 == 0;
+        if vsock && flags.intersects(EventFlags::RDHUP | EventFlags::HUP | EventFlags::ERR) {
+            conn.host_closed = true;
         }
+        self.progress(poll, slot);
     }
 
     fn accept(&mut self, poll: &OwnedFd) {
@@ -207,8 +297,10 @@ impl Proxy {
                 header: [0; 4 + PROXY_MAX_FRAME],
                 have: 0,
                 deadline: Some(now_ms() + HEADER_TIMEOUT_MS),
+                chunks: Chunks::default(),
                 up: Pipe::default(),
                 down: Pipe::default(),
+                host_closed: false,
                 registered: [EventFlags::empty(); 2],
             });
             self.progress(poll, slot);
@@ -222,6 +314,8 @@ impl Proxy {
             let stage = conn.stage;
             let end = match conn.stage {
                 Stage::Header => conn.header(),
+                // The host gave up waiting.
+                Stage::Connecting if conn.host_closed => Some(End::ResetTarget),
                 Stage::Connecting => conn.connecting(),
                 Stage::Piping => conn.pipe(),
                 Stage::Failing => match conn.down.flush(&conn.vsock) {
@@ -281,12 +375,13 @@ impl Conn {
             if self.have == want {
                 break;
             }
-            match rustix::io::read(&self.vsock, &mut self.header[self.have..want]) {
-                Ok(0) => return Some(End::Close),
-                Ok(n) => self.have += n,
-                Err(Errno::AGAIN) => return None,
-                Err(Errno::INTR) => {}
-                Err(_) => return Some(End::Close),
+            match self
+                .chunks
+                .read(&self.vsock, &mut self.header[self.have..want])
+            {
+                Ok(Read::Data(n)) => self.have += n,
+                Ok(Read::Blocked) => return None,
+                Ok(Read::Fin | Read::End) | Err(_) => return Some(End::Close),
             }
             if self.have == 4 && !(1..=PROXY_MAX_FRAME).contains(&want_len(&self.header)) {
                 self.fail(Errno::INVAL.raw_os_error() as u32);
@@ -356,17 +451,25 @@ impl Conn {
 
     fn pipe(&mut self) -> Option<End> {
         let tcp = self.tcp.as_ref().unwrap();
-        // Host to target. A host read error means the host is gone.
-        if self.up.fill(&self.vsock).is_err() {
+        // The host closes the vsock before the target's FIN is passed on only
+        // to abort: after a normal end it closes once it has read that FIN.
+        // Pass on what the host sent before, as far as the target takes it
+        // without waiting, then reset; all of it is in the socket by now.
+        if self.host_closed && !self.down.shut {
+            while self.up.flush(tcp).is_ok()
+                && self.up.is_empty()
+                && matches!(
+                    self.up.fill_from_host(&self.vsock, &mut self.chunks),
+                    Ok(Read::Data(_))
+                )
+            {}
             return Some(End::ResetTarget);
         }
-        // EOF from the host is either a half-close or a full close (abort).
-        // Only an abort shuts the peer's receive side, which fails a send.
-        if self.up.eof
-            && !self.down.shut
-            && net::send(&self.vsock, &[], SendFlags::NOSIGNAL).is_err()
-        {
-            return Some(End::ResetTarget);
+        // Host to target. The end of the vsock stream before the host's FIN
+        // is an abort, and so is a read error.
+        match self.up.fill_from_host(&self.vsock, &mut self.chunks) {
+            Ok(Read::Data(_) | Read::Fin | Read::Blocked) => {}
+            Ok(Read::End) | Err(_) => return Some(End::ResetTarget),
         }
         if self.up.flush(tcp).is_err() {
             return Some(End::Close);
@@ -397,20 +500,22 @@ impl Conn {
         let (mut vsock, mut tcp) = (EventFlags::empty(), EventFlags::empty());
         match self.stage {
             Stage::Header => vsock = EventFlags::IN | EventFlags::RDHUP,
-            Stage::Connecting => tcp = EventFlags::OUT,
+            Stage::Connecting => {
+                vsock = EventFlags::RDHUP;
+                tcp = EventFlags::OUT;
+            }
             Stage::Failing => vsock = EventFlags::OUT,
             Stage::Piping => {
-                if self.up.eof && !self.down.shut {
-                    // Edge-triggered: a later host abort only changes the
-                    // socket's state, and level-triggered EPOLLIN would spin.
-                    vsock = EventFlags::IN | EventFlags::OUT | EventFlags::RDHUP | EventFlags::ET;
-                } else {
-                    if self.up.wants_read() {
-                        vsock |= EventFlags::IN | EventFlags::RDHUP;
-                    }
-                    if !self.down.is_empty() {
-                        vsock |= EventFlags::OUT;
-                    }
+                if self.up.wants_read() {
+                    vsock |= EventFlags::IN;
+                }
+                // Until then a host close is an abort, also behind unread
+                // bytes. Afterwards it is told only by reading the stream.
+                if !self.down.shut {
+                    vsock |= EventFlags::RDHUP;
+                }
+                if !self.down.is_empty() {
+                    vsock |= EventFlags::OUT;
                 }
                 if self.down.wants_read() {
                     tcp |= EventFlags::IN | EventFlags::RDHUP;
@@ -483,5 +588,45 @@ fn connect(target: SocketAddr) -> Result<(File, bool), Errno> {
         Ok(()) => Ok((fd.into(), false)),
         Err(Errno::INPROGRESS) => Ok((fd.into(), true)),
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+
+    fn pair() -> (File, UnixStream) {
+        let (ours, host) = UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        (OwnedFd::from(ours).into(), host)
+    }
+
+    /// Chunks split anywhere, an empty chunk as the FIN, and the end of the
+    /// stream before a FIN.
+    #[test]
+    fn host_chunks() {
+        let (ours, mut host) = pair();
+        let mut chunks = Chunks::default();
+        let mut buf = [0; 4];
+        host.write_all(&[5, 0]).unwrap();
+        assert_eq!(chunks.read(&ours, &mut buf), Ok(Read::Blocked));
+        host.write_all(&[0, 0, b'h', b'e', b'l', b'l', b'o', 0, 0])
+            .unwrap();
+        assert_eq!(chunks.read(&ours, &mut buf), Ok(Read::Data(4)));
+        assert_eq!(&buf, b"hell");
+        assert_eq!(chunks.read(&ours, &mut buf), Ok(Read::Data(1)));
+        assert_eq!(buf[0], b'o');
+        assert_eq!(chunks.read(&ours, &mut buf), Ok(Read::Blocked));
+        host.write_all(&[0, 0]).unwrap();
+        assert_eq!(chunks.read(&ours, &mut buf), Ok(Read::Fin));
+
+        let (ours, mut host) = pair();
+        let mut chunks = Chunks::default();
+        host.write_all(&[3, 0, 0, 0, b'a']).unwrap();
+        drop(host);
+        assert_eq!(chunks.read(&ours, &mut buf), Ok(Read::Data(1)));
+        assert_eq!(chunks.read(&ours, &mut buf), Ok(Read::End));
     }
 }

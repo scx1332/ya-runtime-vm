@@ -1,9 +1,16 @@
 //! `CreateNetwork(VPN_CONNECT)`: a Unix socket whose connections are relayed
 //! to the guest agent's connect-and-pipe port through OpenVMM's hybrid vsock
-//! (`CONNECT <port>\n` on the VM's base socket). Each relayed connection
-//! carries `ProxyOpen`, `ProxyResult` and then raw bytes; the relay adds
-//! nothing. It keeps half-closes and turns a full close before EOF into an
-//! abort, as described for the agent.
+//! (`CONNECT <port>\n` on the VM's base socket).
+//!
+//! The client sends `ProxyOpen`, reads `ProxyResult`, then both sides send
+//! raw bytes. `shutdown(SHUT_WR)` on the client's socket is its FIN; closing
+//! it before reading EOF is an abort. Toward the agent the relay sends the
+//! client's bytes in chunks ([`PROXY_PORT`]) and the FIN as an empty chunk,
+//! and closes the vsock to abort: the guest then learns of an abort from the
+//! stream itself, not from vsock SHUTDOWN flags, which OpenVMM derives from a
+//! cached poll. Guest to client the bytes stay raw: the guest's FIN becomes
+//! `shutdown(SHUT_WR)` of the client's socket, a guest that shuts down both
+//! ways (the target reset) a full close of it.
 use futures::io::{AsyncReadExt, AsyncWriteExt};
 use pal_async::{
     DefaultDriver, DefaultPool,
@@ -30,6 +37,8 @@ pub const VPN_CONNECT: i32 = 2;
 /// Relays open at once; more are refused with EAGAIN, like the agent's 64.
 const MAX_RELAYS: usize = 128;
 const BUFFER: usize = 64 * 1024;
+/// Length prefix of a chunk toward the agent.
+const CHUNK_HEADER: usize = 4;
 /// Work per wakeup before a busy relay yields to other tasks.
 const ROUNDS: usize = 16;
 
@@ -148,6 +157,7 @@ async fn relay(client: UnixStream, base: &Path, driver: &DefaultDriver) -> io::R
         vsock,
         up: Pipe::default(),
         down: Pipe::default(),
+        fin_queued: false,
         guest_reset: false,
     };
     poll_fn(|cx| relay.poll(cx)).await;
@@ -191,6 +201,41 @@ impl Pipe {
             Poll::Pending => return Poll::Pending,
         }
         Poll::Ready(Ok(true))
+    }
+    /// One read into a new chunk if there is room for its header and some
+    /// bytes; Ready(true) if bytes or EOF arrived.
+    fn fill_chunk(
+        &mut self,
+        cx: &mut Context<'_>,
+        from: &mut PolledSocket<UnixStream>,
+    ) -> Poll<io::Result<bool>> {
+        if self.eof || self.end + CHUNK_HEADER >= BUFFER {
+            return Poll::Ready(Ok(false));
+        }
+        let at = self.end;
+        let buf = &mut self.buf()[at + CHUNK_HEADER..];
+        match from.poll_io(cx, InterestSlot::Read, PollEvents::IN, |s| {
+            s.get_mut().read(buf)
+        }) {
+            Poll::Ready(Ok(0)) => self.eof = true,
+            Poll::Ready(Ok(n)) => {
+                self.buf()[at..at + CHUNK_HEADER].copy_from_slice(&(n as u32).to_le_bytes());
+                self.end += CHUNK_HEADER + n;
+            }
+            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+            Poll::Pending => return Poll::Pending,
+        }
+        Poll::Ready(Ok(true))
+    }
+    /// Queues `bytes` if they fit.
+    fn push(&mut self, bytes: &[u8]) -> bool {
+        let at = self.end;
+        if at + bytes.len() > BUFFER {
+            return false;
+        }
+        self.buf()[at..at + bytes.len()].copy_from_slice(bytes);
+        self.end += bytes.len();
+        true
     }
     /// Writes what it can; Ready(true) if any bytes went out.
     fn flush(
@@ -250,10 +295,12 @@ fn hung_up(cx: &mut Context<'_>, socket: &mut PolledSocket<UnixStream>) -> bool 
 struct Relay {
     client: PolledSocket<UnixStream>,
     vsock: PolledSocket<UnixStream>,
-    /// Client to guest.
+    /// Client to guest, in chunks; `shut` once the FIN chunk went out.
     up: Pipe,
     /// Guest to client.
     down: Pipe,
+    /// The client's FIN is queued as an empty chunk.
+    fin_queued: bool,
     /// The guest side was reset: deliver what it sent, then close the client.
     guest_reset: bool,
 }
@@ -265,25 +312,31 @@ impl Relay {
             let mut progress = false;
             // Client to guest.
             if !self.guest_reset {
-                match self.up.fill(cx, &mut self.client) {
+                match self.up.fill_chunk(cx, &mut self.client) {
                     Poll::Ready(Ok(got)) => progress |= got,
                     // The client is gone: abort, so the guest application gets RST.
                     Poll::Ready(Err(_)) => return Poll::Ready(()),
                     Poll::Pending => {}
                 }
-                // A close before the guest's EOF is an abort; a half-close is not.
+                // A close before the guest's EOF is an abort; a half-close is
+                // not. What the client sent before it still goes out if the
+                // vsock takes it now.
                 if self.up.eof && !self.down.shut && hung_up(cx, &mut self.client) {
+                    let _ = self.up.flush(cx, &mut self.vsock);
                     return Poll::Ready(());
+                }
+                if self.up.eof && !self.fin_queued && self.up.push(&[0; CHUNK_HEADER]) {
+                    self.fin_queued = true;
+                    progress = true;
                 }
                 match self.up.flush(cx, &mut self.vsock) {
                     Poll::Ready(Ok(wrote)) => progress |= wrote,
                     Poll::Ready(Err(_)) => self.guest_reset = true,
                     Poll::Pending => {}
                 }
-                if self.up.eof && self.up.is_empty() && !self.up.shut && !self.guest_reset {
-                    if self.vsock.get().shutdown(Shutdown::Write).is_err() {
-                        self.guest_reset = true;
-                    }
+                // The vsock stays open: its end before the guest's EOF is
+                // how an abort reaches the agent.
+                if self.fin_queued && self.up.is_empty() && !self.up.shut {
                     self.up.shut = true;
                     progress = true;
                 }
@@ -331,5 +384,132 @@ impl Relay {
         // Still busy: let other relays and runtime tasks run.
         cx.waker().wake_by_ref();
         Poll::Pending
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::{UnixListener as StdListener, UnixStream as StdStream};
+    use std::time::Duration;
+
+    /// OpenVMM's end of the hybrid vsock socket: answers `CONNECT`, then hands
+    /// each connection over as the agent's end.
+    fn fake_vsock(base: &Path) -> std::sync::mpsc::Receiver<StdStream> {
+        let listener = StdListener::bind(base).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = Vec::new();
+                while line.last() != Some(&b'\n') {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    line.push(byte[0]);
+                }
+                assert_eq!(line, format!("CONNECT {PROXY_PORT}\n").as_bytes());
+                stream.write_all(b"OK 1\n").unwrap();
+                if tx.send(stream).is_err() {
+                    return;
+                }
+            }
+        });
+        rx
+    }
+
+    /// What the agent reads: the chunks' bytes, and whether the FIN came
+    /// before the end of the stream.
+    fn chunks(agent: &mut StdStream) -> (Vec<u8>, bool) {
+        let mut data = Vec::new();
+        loop {
+            let mut len = [0; 4];
+            if agent.read_exact(&mut len).is_err() {
+                return (data, false);
+            }
+            let mut chunk = vec![0; u32::from_le_bytes(len) as usize];
+            if chunk.is_empty() {
+                return (data, true);
+            }
+            if agent.read_exact(&mut chunk).is_err() {
+                return (data, false);
+            }
+            data.extend(chunk);
+        }
+    }
+
+    /// As the client checks for a reset: a zero-length send fails.
+    fn hung_up(client: &StdStream) -> bool {
+        // SAFETY: a valid socket and an empty buffer.
+        unsafe { libc::send(client.as_raw_fd(), std::ptr::null(), 0, libc::MSG_NOSIGNAL) < 0 }
+    }
+
+    fn read_all(stream: &mut StdStream) -> Vec<u8> {
+        let mut data = Vec::new();
+        stream.read_to_end(&mut data).unwrap();
+        data
+    }
+
+    /// Half-close both ways, and abort both ways, as yagna and the agent see it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn half_close_and_abort() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("vm.sock");
+        let agents = fake_vsock(&base);
+        let mut vsock = GuestVsock::new(base);
+        let path = vsock.connect_endpoint().unwrap();
+        tokio::task::spawn_blocking(move || {
+            let connect = || {
+                let client = StdStream::connect(&path).unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let agent = agents.recv_timeout(Duration::from_secs(10)).unwrap();
+                agent
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                (client, agent)
+            };
+
+            // The client's FIN arrives after its bytes; the guest still sends.
+            let (mut client, mut agent) = connect();
+            client.write_all(b"hello").unwrap();
+            client.shutdown(Shutdown::Write).unwrap();
+            assert_eq!(chunks(&mut agent), (b"hello".to_vec(), true));
+            agent.write_all(b"bye").unwrap();
+            agent.shutdown(Shutdown::Write).unwrap();
+            assert_eq!(read_all(&mut client), b"bye");
+            drop(client);
+            assert_eq!(read_all(&mut agent), b"");
+
+            // A client close before EOF: the vsock ends without a FIN.
+            let (client, mut agent) = connect();
+            client.shutdown(Shutdown::Both).unwrap();
+            assert!(!chunks(&mut agent).1);
+
+            // The same after the client's FIN, while the guest still sends.
+            let (mut client, mut agent) = connect();
+            client.write_all(b"y").unwrap();
+            client.shutdown(Shutdown::Write).unwrap();
+            assert_eq!(chunks(&mut agent), (b"y".to_vec(), true));
+            drop(client);
+            assert_eq!(read_all(&mut agent), b"");
+
+            // The guest closes both ways (the target reset): the bytes it sent,
+            // then a full close of the client's socket.
+            let (mut client, agent) = connect();
+            (&agent).write_all(b"z").unwrap();
+            agent.shutdown(Shutdown::Both).unwrap();
+            assert_eq!(read_all(&mut client), b"z");
+            for _ in 0..100 {
+                if hung_up(&client) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("the client's socket is still open after the guest reset");
+        })
+        .await
+        .unwrap();
     }
 }

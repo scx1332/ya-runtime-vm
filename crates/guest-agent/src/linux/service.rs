@@ -190,7 +190,7 @@ impl Reactor {
                     }
                     token if token & 3 == super::proxy::TAG => {
                         if let Some(proxy) = &mut self.proxy {
-                            proxy.event(&self.poll, token);
+                            proxy.event(&self.poll, token, flags);
                         }
                     }
                     token if !self.quitting => {

@@ -1,5 +1,4 @@
-//! VPN_CONNECT against the probe's `tcp-server` in the VM. The default bulk
-//! size is small; `VM_SMOKE_VPN_CONNECT_MIB=256` gives the measured run.
+//! VPN_CONNECT against the probe's `tcp-server` in the VM.
 use anyhow::{bail, ensure};
 use futures::lock::Mutex;
 use std::{
@@ -107,7 +106,7 @@ impl Proxy {
         let start = Instant::now();
         let mut stream = self.command(&[&b"D"[..], &size.to_le_bytes()].concat())?;
         let (mut buf, mut expected) = (vec![0; 1 << 20], vec![0; 1 << 20]);
-        let (mut received, mut hash, mut expected_hash) = (0, FNV, FNV);
+        let mut received = 0;
         loop {
             let n = stream.read(&mut buf)?;
             if n == 0 {
@@ -115,14 +114,10 @@ impl Proxy {
             }
             pattern(received, &mut expected[..n]);
             ensure!(buf[..n] == expected[..n], "download differs at {received}");
-            (hash, expected_hash) = (fnv(hash, &buf[..n]), fnv(expected_hash, &expected[..n]));
             received += n as u64;
         }
         let seconds = start.elapsed().as_secs_f64();
-        ensure!(
-            received == size && hash == expected_hash,
-            "download: {received} of {size} bytes"
-        );
+        ensure!(received == size, "download: {received} of {size} bytes");
         stream.shutdown(Shutdown::Write)?;
         Ok(size as f64 / (1 << 20) as f64 / seconds)
     }
@@ -238,9 +233,13 @@ fn connection_checks(proxy: &Proxy, mib: u64) -> anyhow::Result<()> {
     // 64 connections at once; the 65th is refused with EAGAIN. The agent
     // frees a slot just after the host sees the close; let earlier ones go.
     std::thread::sleep(Duration::from_millis(200));
-    let held = (0..64)
-        .map(|_| proxy.command(b"H"))
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    let held = std::thread::scope(|s| {
+        let opens: Vec<_> = (0..64).map(|_| s.spawn(|| proxy.command(b"H"))).collect();
+        opens
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect::<anyhow::Result<Vec<_>>>()
+    })?;
     let result = proxy.result(&open_to(VM, PORT))?;
     ensure!(
         errno(result) == Some(libc::EAGAIN as u32),
@@ -265,14 +264,19 @@ fn connection_checks(proxy: &Proxy, mib: u64) -> anyhow::Result<()> {
         outcome == format!("reset errno {}", libc::ECONNRESET),
         "abort: {outcome}"
     );
-    // An abort after a half-close arrives as RST once OpenVMM gives up.
+    // An abort after a half-close: EOF, then RST as soon as the host closes
+    // (EPIPE: Linux reports a reset in CLOSE_WAIT so).
     let late = proxy.command(b"A\x03")?;
     late.shutdown(Shutdown::Write)?;
     std::thread::sleep(Duration::from_millis(200));
     drop(late);
     let late = proxy.query(3)?;
+    let after_ms = late
+        .strip_prefix(&format!("eof then reset errno {} after ", libc::EPIPE))
+        .and_then(|rest| rest.strip_suffix(" ms"))
+        .and_then(|ms| ms.parse::<u64>().ok());
     ensure!(
-        late.starts_with("eof then reset"),
+        after_ms.is_some_and(|ms| ms < 1000),
         "abort after half-close: {late}"
     );
     // Target reset: EOF, then the socket is closed in both directions.
@@ -293,26 +297,10 @@ fn connection_checks(proxy: &Proxy, mib: u64) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn summary(mut values: Vec<Duration>) -> String {
-    values.sort();
-    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
-    format!(
-        "n={} p50={:.1} ms p90={:.1} ms max={:.1} ms",
-        values.len(),
-        ms(values[values.len() / 2]),
-        ms(values[values.len() * 9 / 10]),
-        ms(values[values.len() - 1])
-    )
-}
-
 pub async fn check(
     data: &Arc<Mutex<RuntimeData>>,
     events: &mut super::Statuses,
 ) -> anyhow::Result<()> {
-    let mib = std::env::var("VM_SMOKE_VPN_CONNECT_MIB")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(8u64);
     let ga = data.lock().await.ga()?;
     let pipes = [
         None,
@@ -359,10 +347,17 @@ pub async fn check(
     );
     let proxy = Proxy(path);
     let checks = proxy.clone();
-    tokio::task::spawn_blocking(move || connection_checks(&checks, mib)).await??;
+    tokio::task::spawn_blocking(move || connection_checks(&checks, 8)).await??;
 
-    // Process control during bulk traffic: run a command, wait for its exit.
-    let mut command = async || -> anyhow::Result<Duration> {
+    // The agent still runs commands while the proxy moves bulk data.
+    let bulk = tokio::task::spawn_blocking(move || {
+        let up = proxy.clone();
+        let upload = std::thread::spawn(move || up.upload(8 << 20));
+        let download = proxy.download(8 << 20);
+        upload.join().unwrap().and(download)
+    });
+    let mut slowest = Duration::ZERO;
+    for _ in 0..5 {
         let start = Instant::now();
         let pid = ga
             .lock()
@@ -379,30 +374,10 @@ pub async fn check(
             .await?
             .map_err(|e| anyhow::anyhow!("exit probe: {e}"))?;
         ensure!(events.collect(pid).await?.2 == 0);
-        Ok(start.elapsed())
-    };
-    let mut idle = Vec::new();
-    for _ in 0..20 {
-        idle.push(command().await?);
+        slowest = slowest.max(start.elapsed());
     }
-    let size = mib << 20;
-    let (up, down) = (proxy.clone(), proxy.clone());
-    let bulk = tokio::task::spawn_blocking(move || {
-        let upload = std::thread::spawn(move || up.upload(size));
-        let download = down.download(size);
-        (upload.join().unwrap(), download)
-    });
-    let mut busy = Vec::new();
-    while !bulk.is_finished() || busy.len() < 5 {
-        busy.push(command().await?);
-    }
-    let (upload, download) = bulk.await?;
-    let (upload, download) = (upload?, download?);
-    println!(
-        "VPN_CONNECT_FAIRNESS_OK: command run-to-exit idle {}; during {mib} MiB up + {mib} MiB down at once ({upload:.1} / {download:.1} MiB/s) {}",
-        summary(idle),
-        summary(busy)
-    );
+    bulk.await??;
+    println!("VPN_CONNECT_COMMANDS_OK: 5 commands during bulk traffic, slowest {slowest:?}");
 
     ensure!(ga.lock().await.kill(server).await?.is_ok());
     let (_, err, status) = events.collect(server).await?;

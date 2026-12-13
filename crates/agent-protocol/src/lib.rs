@@ -129,8 +129,17 @@ pub fn decode(bytes: &[u8]) -> Result<Message, postcard::Error> {
 
 /// Connect-and-pipe: the host opens one vsock connection to this port per TCP
 /// connection, sends [`ProxyOpen`], reads [`ProxyResult`], then both sides
-/// exchange raw bytes. Frames use the control channel's framing; yagna
-/// implements them from the bytes pinned in the tests below.
+/// exchange bytes. [`ProxyOpen`] and [`ProxyResult`] use the control
+/// channel's framing; yagna implements them from the bytes pinned in the
+/// tests below.
+///
+/// Host to guest, everything (`ProxyOpen` included) goes in chunks: a
+/// little-endian u32 length, then that many bytes. An empty chunk is the
+/// host's FIN. The end of the vsock stream before it, or before the guest
+/// has shut down its sending side, is an abort: the agent resets the target.
+/// Guest to host the bytes are raw: shutdown(SHUT_WR) is the target's FIN,
+/// shutting down both ways its reset. The vsock SHUTDOWN flags thus never
+/// have to tell a host FIN from a host abort.
 pub const PROXY_PORT: u32 = 1025;
 pub const PROXY_VERSION: u16 = 1;
 /// Largest ProxyOpen frame body (postcard and CRC) the agent accepts.
