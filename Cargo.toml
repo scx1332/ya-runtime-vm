@@ -7,6 +7,7 @@ members = [
     "third_party/virtio_net",
     "build/openvmm/vmm_core/virt_kvm",
     "build/openvmm/vm/kvm",
+    "crates/exe-unit-vm",
 ]
 default-members = ["crates/runtime", "crates/agent-protocol"]
 resolver = "2"
@@ -30,3 +31,17 @@ virtio_net = { path = "third_party/virtio_net" }
 # Prepared from a pinned checkout by `mise run openvmm-prepare`.
 virt_kvm = { path = "build/openvmm/vmm_core/virt_kvm" }
 kvm = { path = "build/openvmm/vm/kvm" }
+
+# The ExeUnit in crates/exe-unit-vm builds with the patches of its own yagna
+# workspace, which do not carry over to a dependent workspace. Keep them equal
+# to the yagna tree's root Cargo.toml.
+[patch.crates-io]
+ya-service-bus = { git = "https://github.com/scx1332/ya-service-bus.git", rev = "23326db48bc233d2b87b8009f18e17232c04ece9" }
+ya-sb-proto = { git = "https://github.com/scx1332/ya-service-bus.git", rev = "23326db48bc233d2b87b8009f18e17232c04ece9" }
+ya-sb-util = { git = "https://github.com/scx1332/ya-service-bus.git", rev = "23326db48bc233d2b87b8009f18e17232c04ece9" }
+ya-client-model = { git = "https://github.com/golemfactory/ya-client.git", rev = "41e7d99048dc04f8e3de4a8b86273926d71872c9" }
+golem-certificate = { git = "https://github.com/golemfactory/golem-certificate.git", rev = "f2d7514c18fc066e9cfb796090b90f5b27cfe1c6" }
+iroh = { git = "https://github.com/golemfactory/iroh", rev = "4ad24ac2761e97fe57791d8d898fd608b78ca0d5" }
+iroh-base = { git = "https://github.com/golemfactory/iroh", rev = "4ad24ac2761e97fe57791d8d898fd608b78ca0d5" }
+iroh-dns = { git = "https://github.com/golemfactory/iroh", rev = "4ad24ac2761e97fe57791d8d898fd608b78ca0d5" }
+iroh-relay = { git = "https://github.com/golemfactory/iroh", rev = "4ad24ac2761e97fe57791d8d898fd608b78ca0d5" }

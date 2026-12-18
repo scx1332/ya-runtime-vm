@@ -1,0 +1,32 @@
+[package]
+name = "ya-exe-unit-vm"
+description = "yagna's ExeUnit supervisor with the VM runtime linked in"
+version = "0.6.0"
+authors = ["Golem Factory <contact@golem.network>"]
+edition = "2024"
+license = "GPL-3.0"
+publish = false
+
+[[bin]]
+name = "ya-exe-unit-vm"
+path = "src/main.rs"
+
+[dependencies]
+# The ExeUnit and its runtime API (0.7) come from a yagna tree. The root
+# Cargo.toml repeats that tree's [patch] section: keep both on one revision.
+ya-exe-unit = { git = "https://github.com/scx1332/yagna-dev.git", rev = "af2882dd480891bc86aa977c8eca0887c52a32f7" }
+ya-runtime-api = { git = "https://github.com/scx1332/yagna-dev.git", rev = "af2882dd480891bc86aa977c8eca0887c52a32f7", features = ["server"] }
+ya-runtime-vm = { path = "../runtime" }
+# The runtime's SDK, with its own runtime API (0.6); see src/convert.rs.
+ya-runtime-sdk.workspace = true
+
+actix-rt = "2.7"
+anyhow = "1.0"
+dotenv = "0.15.0"
+futures = "0.3"
+log = "0.4"
+structopt = "0.3"
+tokio = { version = "1.54.1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+prost = "0.10"

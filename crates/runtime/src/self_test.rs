@@ -47,8 +47,9 @@ impl Drop for RaiiDir {
 pub(crate) async fn test(
     pci_device_id: Option<Vec<String>>,
     test_config: TestConfig,
+    out: impl Write,
 ) -> Result<(), Error> {
-    run_self_test(verify_status, pci_device_id, test_config)
+    run_self_test(verify_status, pci_device_id, test_config, out)
         .await
         .map_err(|error| Error::from(format!("{error:#}")))
 }
@@ -58,10 +59,12 @@ pub(crate) fn verify_status(status: anyhow::Result<Value>) -> anyhow::Result<Str
     Ok(serde_json::to_string(&status)?)
 }
 
+/// Writes the handled result, if not empty, and a newline to `out`.
 pub(crate) async fn run_self_test<HANDLER>(
     handle_result: HANDLER,
     pci_device_id: Option<Vec<String>>,
     test_config: TestConfig,
+    mut out: impl Write,
 ) -> anyhow::Result<()>
 where
     HANDLER: Fn(anyhow::Result<Value>) -> anyhow::Result<String>,
@@ -135,11 +138,11 @@ where
     let out_result = read_json(&output_file);
     let result = handle_result(out_result).context("handling self-test result")?;
     if !result.is_empty() {
-        // the server refuses to stop by itself; print output to stdout
-        let mut stdout = std::io::stdout().lock();
-        stdout.write_all(result.as_bytes())?;
-        stdout.write_all(b"\n")?;
-        stdout.flush()?;
+        // the server refuses to stop by itself; the binary prints output to
+        // stdout, a caller in the same process collects it
+        out.write_all(result.as_bytes())?;
+        out.write_all(b"\n")?;
+        out.flush()?;
     }
 
     log::debug!("Deleting output files");

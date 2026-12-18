@@ -19,6 +19,7 @@ use futures::lock::Mutex;
 use std::collections::HashMap;
 use std::convert::TryFrom;
 use std::env;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -215,6 +216,30 @@ impl ya_runtime_sdk::Runtime for Runtime {
     }
 
     fn offer<'a>(&mut self, ctx: &mut Context<Self>) -> OutputResponse<'a> {
+        Self::offer_to(ctx, std::io::stdout())
+            .map(|result| result.map(|()| None))
+            .boxed_local()
+    }
+
+    fn test<'a>(&mut self, ctx: &mut Context<Self>) -> EmptyResponse<'a> {
+        Self::test_to(ctx, std::io::stdout())
+    }
+
+    fn join_network<'a>(
+        &mut self,
+        join: server::CreateNetwork,
+        _: &mut Context<Self>,
+    ) -> EndpointResponse<'a> {
+        join_network(self.data.clone(), join)
+            .map_err(Into::into)
+            .boxed_local()
+    }
+}
+
+impl Runtime {
+    /// The `offer-template` command, with the template written to `out`
+    /// instead of stdout.
+    pub fn offer_to<'a>(ctx: &Context<Self>, out: impl Write + 'a) -> EmptyResponse<'a> {
         let pci_device_id = ctx.cli.runtime.pci_device.clone();
         let test_config = ctx.cli.runtime.test_config.clone();
         self_test::run_self_test(
@@ -226,29 +251,18 @@ impl ya_runtime_sdk::Runtime for Runtime {
             },
             pci_device_id,
             test_config,
+            out,
         )
-        .map(|result| {
-            result
-                .map(|()| None)
-                .map_err(|error| Error::from(format!("{error:#}")))
-        })
+        .map(|result| result.map_err(|error| Error::from(format!("{error:#}"))))
         .boxed_local()
     }
 
-    fn test<'a>(&mut self, ctx: &mut Context<Self>) -> EmptyResponse<'a> {
+    /// The `test` command, with the self-test's result written to `out`
+    /// instead of stdout.
+    pub fn test_to<'a>(ctx: &Context<Self>, out: impl Write + 'a) -> EmptyResponse<'a> {
         let pci_device_id = ctx.cli.runtime.pci_device.clone();
         let test_config = ctx.cli.runtime.test_config.clone();
-        self_test::test(pci_device_id, test_config).boxed_local()
-    }
-
-    fn join_network<'a>(
-        &mut self,
-        join: server::CreateNetwork,
-        _: &mut Context<Self>,
-    ) -> EndpointResponse<'a> {
-        join_network(self.data.clone(), join)
-            .map_err(Into::into)
-            .boxed_local()
+        self_test::test(pci_device_id, test_config, out).boxed_local()
     }
 }
 
