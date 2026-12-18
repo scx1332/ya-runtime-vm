@@ -51,6 +51,14 @@ use ya_runtime_sdk::{
 
 const FILE_DEPLOYMENT: &str = "deployment.json";
 const DEFAULT_CWD: &str = "/";
+/// The guest's buffer for each of a process's stdout and stderr. The guest
+/// agent reads the process's pipe into it and stops reading while it is full,
+/// so a writer faster than the client blocks and no output is lost ("cyclic"
+/// buffers behave the same). Each output query drains at most
+/// [`vmrt::OUTPUT_QUERY_LEN`]: room for two lets the guest read the next
+/// piece from the pipe while one is on its way, and announce it together with
+/// the reply. Costs the guest up to twice this per running process.
+const OUTPUT_BUFFER: u64 = 2 * ya_vm_agent_protocol::OUTPUT_CHUNK as u64;
 
 #[derive(StructOpt, Clone, Default)]
 #[structopt(rename_all = "kebab-case")]
@@ -400,8 +408,8 @@ async fn run_process(
     let argv = run.args.iter().map(|s| s.as_ref()).collect::<Vec<&str>>();
     let fds = [
         None,
-        Some(RedirectFdType::RedirectFdPipeCyclic(0x1000)),
-        Some(RedirectFdType::RedirectFdPipeCyclic(0x1000)),
+        Some(RedirectFdType::RedirectFdPipeCyclic(OUTPUT_BUFFER)),
+        Some(RedirectFdType::RedirectFdPipeCyclic(OUTPUT_BUFFER)),
     ];
     let mut ga = ga.lock().await;
     let result = if entrypoint {

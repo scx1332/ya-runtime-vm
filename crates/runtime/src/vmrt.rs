@@ -23,6 +23,15 @@ use crate::guest_agent_comm::{GuestAgent, Notification};
 const DIR_RUNTIME: &str = "runtime";
 const GUEST_AGENT_VSOCK_PORT: u32 = ya_vm_agent_protocol::VSOCK_PORT;
 
+/// Output bytes asked of the guest per query; it answers with at most
+/// `OUTPUT_CHUNK` (64 KiB). Slightly less keeps the reply, together with the
+/// output notification the guest queues just before it, within the 64 KiB of
+/// credit OpenVMM's virtio-vsock device grants the guest, so the guest sends
+/// the whole reply without waiting for a credit update. It also keeps a piece
+/// within the ExeUnit's largest output event (65535 bytes), which would
+/// otherwise split each 64 KiB piece into two events.
+pub(crate) const OUTPUT_QUERY_LEN: u64 = ya_vm_agent_protocol::OUTPUT_CHUNK as u64 - 128;
+
 fn guest_halt_error(reason: &HaltReason) -> anyhow::Error {
     let mut message = format!(
         "OpenVMM guest halted: {reason:?}. See preceding OpenVMM errors for the underlying cause."
@@ -301,7 +310,7 @@ async fn query_output(ga: &Arc<Mutex<GuestAgent>>, id: u64, fd: u32) -> Vec<u8> 
     let result = ga
         .lock()
         .await
-        .query_output(id, fd as u8, 0, u64::MAX)
+        .query_output(id, fd as u8, 0, OUTPUT_QUERY_LEN)
         .await;
     match result {
         Ok(Ok(output)) => output,
@@ -450,12 +459,13 @@ mod tests {
                     ] {
                         let Message::Request {
                             id,
-                            command: Command::QueryOutput { fd, .. },
+                            command: Command::QueryOutput { fd, len: asked, .. },
                         } = read_message(&mut guest).await.unwrap()
                         else {
                             panic!("expected output query");
                         };
                         assert_eq!(fd, expected);
+                        assert_eq!(asked, OUTPUT_QUERY_LEN);
                         tokio::task::yield_now().await;
                         write_message(
                             &mut guest,
@@ -493,5 +503,23 @@ mod tests {
                 responder.await.unwrap();
             })
             .await;
+    }
+
+    #[test]
+    fn a_full_output_reply_fits_one_vsock_credit_window_and_one_exeunit_event() {
+        let wire = |message: &Message| ya_vm_agent_protocol::encode(message).unwrap().len() + 4;
+        // The largest IDs give the longest frames.
+        let reply = wire(&Message::Response {
+            id: u64::MAX,
+            result: Ok(Value::Bytes(vec![0; OUTPUT_QUERY_LEN as usize])),
+        });
+        let notification = wire(&Message::Event(Event::OutputAvailable {
+            id: u64::MAX,
+            fd: 2,
+        }));
+        // The credit OpenVMM's virtio-vsock device grants (TX_BUF_SIZE).
+        assert!(reply + notification <= 64 * 1024);
+        // The ExeUnit's largest output event.
+        assert!(OUTPUT_QUERY_LEN <= u64::from(u16::MAX));
     }
 }

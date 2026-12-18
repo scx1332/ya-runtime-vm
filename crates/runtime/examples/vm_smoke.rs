@@ -93,7 +93,7 @@ fn entrypoint_output() -> (Vec<u8>, Vec<u8>) {
     }
     (out, err)
 }
-// 2.4 MB of stdout: about 600 times the runtime API's 4 KiB cyclic buffer.
+// 2.4 MB of stdout: about 18 times the runtime's 128 KiB output buffer.
 const ENTRYPOINT_LINES: usize = 200_000;
 const ENTRYPOINT_EXIT: i32 = 42;
 

@@ -52,7 +52,7 @@ termination.
 
 Each VM starts like `start --start-entrypoint`, with the probe as
 the image entrypoint. When signalled, it writes 2.4 MB of numbered stdout lines
-(about 600 times the 4 KiB cyclic buffer) and 150 KB of stderr, then exits with
+(about 18 times the 128 KiB output buffer) and 150 KB of stderr, then exits with
 42. Every byte must arrive in order with the exit code before the guest powers
 off. After that, `stop()` must succeed, and run, kill and network commands must
 fail, all within finite timeouts. Explicit RAM/storage
