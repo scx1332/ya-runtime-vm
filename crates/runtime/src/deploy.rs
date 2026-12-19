@@ -12,6 +12,8 @@ use uuid::Uuid;
 use ya_client_model::activity::exe_script_command::VolumeMount;
 use ya_runtime_sdk::runtime_api::deploy::ContainerVolume;
 
+const MAX_CONFIG_JSON_LEN: u32 = 1024 * 1024;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct DeploymentMount {
     pub name: String,
@@ -52,6 +54,11 @@ impl Deployment {
             input.read_exact(&mut buf).await?;
             std::str::from_utf8(&buf)?.parse()?
         };
+        if json_len > MAX_CONFIG_JSON_LEN {
+            return Err(anyhow::anyhow!(
+                "ContainerConfig JSON length {json_len} exceeds maximum {MAX_CONFIG_JSON_LEN} bytes"
+            ));
+        }
         let crc: u32 = {
             let offset = 4 + json_len as i64 + 8;
             input.seek(SeekFrom::End(-offset)).await?;
@@ -131,6 +138,34 @@ impl Deployment {
         })
     }
 
+    pub fn startup_config(&self) -> ya_vm_agent_protocol::StartupConfig {
+        use ya_vm_agent_protocol::{StartupConfig, StartupVolume, StartupVolumeKind};
+        StartupConfig {
+            hostname: self.hostname.clone(),
+            volumes: self
+                .mounts
+                .iter()
+                .enumerate()
+                .filter_map(|(index, mount)| {
+                    let kind = match &mount.mount {
+                        VolumeMount::Host {} => return None,
+                        VolumeMount::Storage { errors, .. } => StartupVolumeKind::Storage {
+                            serial: format!("vol-{index}"),
+                            errors: errors.clone().unwrap_or_else(|| "continue".into()),
+                        },
+                        VolumeMount::Ram { size } => StartupVolumeKind::Ram {
+                            size: size.as_u64(),
+                        },
+                    };
+                    Some(StartupVolume {
+                        path: mount.guest_path.clone(),
+                        kind,
+                    })
+                })
+                .collect(),
+        }
+    }
+
     pub fn env(&self) -> Vec<&str> {
         self.config
             .env
@@ -168,4 +203,72 @@ fn parse_volumes(volumes: Option<&HashMap<String, HashMap<(), ()>>>) -> Vec<Cont
             path: key.to_string(),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn startup_config_keeps_storage_serials_and_literal_paths() {
+        use ya_vm_agent_protocol::StartupVolumeKind;
+        let deployment = Deployment {
+            hostname: "golem".into(),
+            mounts: vec![
+                DeploymentMount {
+                    name: "ram".into(),
+                    guest_path: "/".into(),
+                    mount: VolumeMount::Ram {
+                        size: "128MiB".parse().unwrap(),
+                    },
+                },
+                DeploymentMount {
+                    name: "disk".into(),
+                    guest_path: "/output with spaces/\"quoted\"".into(),
+                    mount: VolumeMount::Storage {
+                        size: "16MiB".parse().unwrap(),
+                        preallocate: None,
+                        errors: None,
+                    },
+                },
+            ],
+            ..Default::default()
+        };
+        let config = deployment.startup_config();
+        assert_eq!(config.hostname, "golem");
+        assert_eq!(config.volumes[0].path, "/");
+        assert_eq!(
+            config.volumes[0].kind,
+            StartupVolumeKind::Ram {
+                size: 128 * 1024 * 1024
+            }
+        );
+        assert_eq!(config.volumes[1].path, deployment.mounts[1].guest_path);
+        assert_eq!(
+            config.volumes[1].kind,
+            StartupVolumeKind::Storage {
+                serial: "vol-1".into(),
+                errors: "continue".into(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_footer_json_length() {
+        let mut fake_image = vec![0u8; 32];
+        // Footer claiming 99,999,999 bytes of JSON (> 1 MiB cap).
+        fake_image.extend_from_slice(b"99999999");
+        let err = Deployment::try_from_input(
+            Cursor::new(fake_image),
+            1,
+            256,
+            &[],
+            HashMap::new(),
+            "golem".into(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum"));
+    }
 }
